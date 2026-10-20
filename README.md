@@ -12,7 +12,7 @@
 ├── server.js           # 一体式服务器：静态页面 + WebSocket 同端口（Node.js；含匹配队列与聊天转发）
 ├── package.json        # 依赖声明（ws）
 ├── package-lock.json
-└── node_modules/ws/    # ws 依赖已内置，无需 npm install
+└── node_modules/ws/    # 注意！仓库没有此文件夹！需要通过 npm install 进行安装
 
 Resources/              # 必须与 server.js 同级（页面里写的是 ../Resources/...，浏览器会自动归一化为 /Resources/...）
 ├── board.png           # 棋盘图（888×888，15×15 路）
