@@ -184,7 +184,7 @@ body {
     text-shadow: none;
 }
 
-/* 人机/联机顶部：当前回合执子方提示（执黑 / 执白） */
+/* 人机/联机顶部：本端玩家本局执子提示（执黑 / 执白，整局固定） */
 .turn-role {
     font-size: clamp(13px, 2.1vh, 20px);
     font-weight: bold;

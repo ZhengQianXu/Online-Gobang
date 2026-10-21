@@ -444,16 +444,22 @@
         updateTurnRole();
     }
 
-    // 人机/联机模式顶部提示：当前回合由哪一方执子（执黑 / 执白）；其他模式或非对局中隐藏
+    // 人机/联机模式顶部提示：标记本端玩家本局执子颜色（执黑 / 执白）。
+    // 整局固定，不随当前回合切换；其他模式或非对局中隐藏。
     function updateTurnRole() {
         if (!turnRoleEl) return;
-        var show = state.isGamePlaying && (state.mode === 'ai' || state.mode === 'online');
-        if (!show) {
+        if (!state.isGamePlaying || (state.mode !== 'ai' && state.mode !== 'online')) {
             turnRoleEl.classList.add('hidden');
             turnRoleEl.textContent = '';
             return;
         }
-        turnRoleEl.textContent = state.isBlackRound ? '执黑' : '执白';
+        var playerColor = (state.mode === 'ai') ? state.aiPlayerColor : state.myColor;
+        if (!playerColor) {
+            turnRoleEl.classList.add('hidden');
+            turnRoleEl.textContent = '';
+            return;
+        }
+        turnRoleEl.textContent = playerColor === 'black' ? '执黑' : '执白';
         turnRoleEl.classList.remove('hidden');
     }
 
