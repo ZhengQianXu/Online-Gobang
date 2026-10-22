@@ -163,7 +163,7 @@
     <div id="chatOverlay" class="overlay hidden">
         <div class="popup">
             <div class="popup-title">快捷聊天</div>
-            <div class="chat-note">仅可发送固定短语，服务端校验后转发给对方</div>
+            <div class="chat-note">点击短语立即发送并收起面板；仅可发送固定短语，服务端校验后转发给对方</div>
             <div id="chatLog" class="chat-log"></div>
             <div id="chatPhrases" class="chat-phrases"></div>
             <div class="confirm-actions">
@@ -184,8 +184,8 @@
         </div>
     </div>
 
-    <!-- 收到对方快捷聊天时的浮动气泡 -->
-    <div id="chatBubble" class="chat-bubble hidden"></div>
+    <!-- 快捷聊天浮动消息：可同时显示多条，对方在左、己方在右，逐条自动消失 -->
+    <div id="chatBubbles" class="chat-bubbles"></div>
 
     <audio id="bgmAudio" loop preload="none">
         <source src="../Resources/music/bgm.mp3" type="audio/mpeg">

@@ -534,6 +534,27 @@ body {
     to { filter: brightness(1.4); box-shadow: 0 0 16px 8px #ffd54f; }
 }
 
+/* 联机悔棋预览：醒目高亮同意后会被撤掉的棋子，让玩家确认前看清局面 */
+.chess.undo-preview {
+    z-index: 6;
+    outline: 3px solid #ffeb3b;
+    outline-offset: 2px;
+    animation: undoPreviewPulse 0.85s ease-in-out infinite alternate;
+}
+
+@keyframes undoPreviewPulse {
+    from {
+        transform: translate(-50%, -50%) scale(1);
+        filter: brightness(1.12) drop-shadow(0 0 4px #ff5722);
+        box-shadow: 0 0 0 2px rgba(255, 235, 59, 0.85), 0 0 8px 4px rgba(255, 87, 34, 0.8);
+    }
+    to {
+        transform: translate(-50%, -50%) scale(1.2);
+        filter: brightness(1.35) drop-shadow(0 0 9px #ff5722);
+        box-shadow: 0 0 0 4px #ffeb3b, 0 0 18px 9px rgba(255, 87, 34, 0.9);
+    }
+}
+
 .controls {
     display: flex;
     flex-direction: column;
@@ -641,6 +662,89 @@ body {
     justify-content: center;
     align-items: center;
     z-index: 100;
+}
+
+/* 浮层分层：普通弹窗 < 结算 < 确认框，避免结算画面被其他弹窗挡住或确认按钮点不到 */
+#roomOverlay,
+#popupOverlay,
+#recordsOverlay,
+#timeOverlay,
+#chatOverlay,
+#puzzleOverlay {
+    z-index: 150;
+}
+
+#victoryOverlay {
+    z-index: 200;
+}
+
+#confirmOverlay {
+    z-index: 300;
+}
+
+/* 联机悔棋确认：固定在页面上方，背景透明，不遮挡棋盘和高亮棋子 */
+#confirmOverlay.undo-confirm {
+    background: transparent;
+    align-items: flex-start;
+    justify-content: center;
+    padding: max(8px, env(safe-area-inset-top)) 10px 0;
+}
+
+#confirmOverlay.undo-confirm .popup {
+    box-sizing: border-box;
+    width: min(94vw, 640px);
+    max-width: 640px;
+    padding: 12px 18px;
+    border: 2px solid #8b5a2b;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
+    animation: undoPanelIn 0.22s ease-out;
+}
+
+#confirmOverlay.undo-confirm .popup-title {
+    margin-bottom: 5px;
+    font-size: clamp(17px, 2.4vh, 22px);
+}
+
+#confirmOverlay.undo-confirm .popup-content {
+    margin-bottom: 9px;
+    line-height: 1.55;
+    font-size: clamp(13px, 1.9vh, 16px);
+}
+
+#confirmOverlay.undo-confirm .confirm-actions {
+    margin-top: 0;
+}
+
+#confirmOverlay.undo-confirm .confirm-actions .ctrl-btn {
+    padding: 8px 24px;
+}
+
+@keyframes undoPanelIn {
+    from { transform: translateY(-10px); opacity: 0; }
+    to { transform: translateY(0); opacity: 1; }
+}
+
+/* 矮屏（横屏手机等）压缩顶部悔棋确认，进一步避免压到棋盘 */
+@media (max-height: 560px) {
+    #confirmOverlay.undo-confirm {
+        padding-top: max(4px, env(safe-area-inset-top));
+    }
+    #confirmOverlay.undo-confirm .popup {
+        padding: 8px 12px;
+    }
+    #confirmOverlay.undo-confirm .popup-title {
+        margin-bottom: 2px;
+        font-size: 15px;
+    }
+    #confirmOverlay.undo-confirm .popup-content {
+        margin-bottom: 6px;
+        font-size: 12px;
+        line-height: 1.35;
+    }
+    #confirmOverlay.undo-confirm .confirm-actions .ctrl-btn {
+        padding: 6px 18px;
+        font-size: 12px;
+    }
 }
 
 .hidden {
@@ -797,7 +901,7 @@ body {
     width: 10px;
     height: 10px;
     pointer-events: none;
-    z-index: 99;
+    z-index: 250;
     animation: confettiFall 2.5s linear forwards;
 }
 
@@ -818,7 +922,7 @@ body {
     top: -12vh;
     border-radius: 10px;
     pointer-events: none;
-    z-index: 130;
+    z-index: 250;
     opacity: 0;
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
     animation-name: eggFall;
@@ -974,6 +1078,9 @@ body {
 }
 
 .chat-msg {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
     padding: 6px 10px;
     border-radius: 10px;
     max-width: 82%;
@@ -994,6 +1101,32 @@ body {
     color: #3a2a1a;
 }
 
+/* 己方/对方发言标签：颜色区分，聊天记录中一眼可辨 */
+.chat-author {
+    flex: 0 0 auto;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-size: 0.9em;
+    font-weight: bold;
+    line-height: 1.5;
+    white-space: nowrap;
+}
+
+.chat-author.me {
+    background: #1b5e20;
+    color: #fff;
+}
+
+.chat-author.opp {
+    background: #8b5a2b;
+    color: #fff;
+}
+
+.chat-text {
+    flex: 1;
+    min-width: 0;
+}
+
 .chat-phrases {
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -1012,34 +1145,74 @@ body {
     background: #8b5a2b;
 }
 
-/* 收到对方聊天时的浮动气泡 */
-.chat-bubble {
+/* 浮动聊天消息容器：多条消息逐条向下排列，对方在左、己方在右，不互相覆盖 */
+.chat-bubbles {
     position: fixed;
-    left: 50%;
     top: 12vh;
-    transform: translateX(-50%);
+    left: 0;
+    right: 0;
+    z-index: 95;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 0 14px;
+    pointer-events: none;
+}
+
+/* 单条聊天浮动气泡：独立存在、独立淡出，新消息不会覆盖旧消息 */
+.chat-bubble {
+    flex: 0 0 auto;
+    max-width: min(78vw, 520px);
     background: #fff176;
     color: #3a2a1a;
     font-weight: bold;
     padding: 10px 18px;
-    border-radius: 22px;
+    border-radius: 18px;
     border: 2px solid #8b5a2b;
     box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
-    z-index: 95;
-    max-width: 80vw;
     font-size: clamp(13px, 1.9vh, 16px);
-    animation: bubblePop 0.3s ease-out;
+    line-height: 1.35;
+    word-break: break-word;
+    animation: bubblePop 0.25s ease-out;
     pointer-events: none;
+}
+
+/* 对方的消息靠左 */
+.chat-bubble.opp {
+    align-self: flex-start;
+    background: #fff176;
+    border-color: #8b5a2b;
+    color: #3a2a1a;
+}
+
+/* 己方的消息靠右，与对方消息区分 */
+.chat-bubble.me {
+    align-self: flex-end;
+    background: #c8e6c9;
+    border-color: #2e7d32;
+    color: #1b5e20;
+}
+
+.chat-bubble.leaving {
+    animation: bubbleOut 0.26s ease-in forwards;
 }
 
 @keyframes bubblePop {
     from {
-        transform: translateX(-50%) scale(0.5);
+        transform: scale(0.88);
         opacity: 0;
     }
     to {
-        transform: translateX(-50%) scale(1);
+        transform: scale(1);
         opacity: 1;
+    }
+}
+
+@keyframes bubbleOut {
+    to {
+        transform: translateY(-6px) scale(0.96);
+        opacity: 0;
     }
 }
 

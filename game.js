@@ -48,18 +48,23 @@
         isBgmOn: true,
         isEffectOn: true,
         timerId: null,
+        timeoutTimer: null,      // 本地计时归零后的自动落子定时器（悔棋/落子/结算时取消）
         lastTimestamp: 0,
         timeoutPending: false,   // 本地计时归零后等待自动落子（期间保持显示 0）
-        lastServerTick: 0,       // 联机模式最近一次收到的服务端 tick（归零期间用于判断是否已落子）
+        lastServerTick: 0,       // 联机模式最近一次收到的服务端 tick
         isAiThinking: false,     // 人机模式：AI 思考期间忽略玩家点击
         undoLeft: { black: 3, white: 3 },   // 本局剩余悔棋次数：黑/白各自计数（本地双人分开、人机/联机各算各的）
         undoBlocked: false,      // 联机：对方拒绝悔棋后，本次回合不能再申请（落子后解除）
+        undoRequestPending: false, // 联机：我发出的悔棋请求正在等待对方处理（期间禁止手动落子，避免与服务端撤销顺序冲突）
+        undoPreview: [],         // 联机：当前悔棋请求同意后会被撤掉的棋子坐标 [{row,col}]
         iTimeRequester: false,   // 联机：本次计时修改请求是否由我发起（区分“对方已同意/你已同意”文案）
         aiPlayerColor: 'black',  // 人机模式：玩家执子颜色（每局结束双方交换，默认玩家黑先手）
         moveHistory: [],         // 本局落子记录 [{row,col,name}]，供悔棋撤销
         roundTime: ROUND_TIME,   // 回合时间（秒），5-60，可自定义；联机双方同意后同步
         aiTimer: null,           // 人机模式 AI 落子的延迟定时器（悔棋时需取消）
         ws: null,
+        wsQueue: [],             // 连接建立前暂存的待发送消息，避免多个 onopen 互相覆盖
+        exitPending: false,      // 已点击退出房间：忽略仍在途的 created/joined/start 响应
         roomCode: '',
         onlineConnected: false,
         roomFull: false,       // 对手是否已加入房间（true 才算进入联机场景，此时禁止切模式/重开弹窗）
@@ -90,8 +95,7 @@
     var boardWrapper = null;
     var puzzleModeBtn, puzzleOverlay, puzzleList, puzzleClose;
     var matchBtn;
-    var chatBtn, chatOverlay, chatLogEl, chatPhrasesEl, chatClose, chatBubble;
-    var chatBubbleTimer = null;
+    var chatBtn, chatOverlay, chatLogEl, chatPhrasesEl, chatClose, chatBubbles;
 
     var intersectionEls = [];
     var pieceEls = { black: [], white: [] };
@@ -166,7 +170,7 @@
     }
 
     function onSelectChess(chessName) {
-        if (!state.isGamePlaying) return;
+        if (!state.isGamePlaying || typeof chessName !== 'string') return;
         if ((state.mode === 'ai' || state.mode === 'puzzle') && !isPlayerTurn()) return;   // 人机/残局：非玩家回合玩家不能选子
         var color = chessName.substring(0, 5);
         if ((state.isBlackRound && color === 'white') ||
@@ -174,6 +178,7 @@
         if (state.mode === 'online' && state.myColor && color !== state.myColor) return;
         if (state.mode === 'ai' && color !== state.aiPlayerColor) return;   // 人机：玩家只能选自己颜色的棋子
         if (state.mode === 'puzzle' && color !== state.myColor) return;     // 残局：玩家只能选自己颜色（黑）的棋子
+        // 5 种字随时都可以选择、重复使用；是否已经用过不影响可选状态。
         state.selectedChessName = chessName;
         pieceEls.black.forEach(function (el) {
             el.classList.toggle('selected', el.dataset.name === chessName);
@@ -183,8 +188,53 @@
         });
     }
 
+    // 当前该谁落子
+    function currentTurnColor() {
+        return state.isBlackRound ? 'black' : 'white';
+    }
+
+    // 当前是否由本端玩家操作（本地双人始终可操作）
+    function isLocalTurn() {
+        var color = currentTurnColor();
+        if (state.mode === 'local') return true;
+        if (state.mode === 'online') return state.myColor === color;
+        if (state.mode === 'ai' || state.mode === 'puzzle') return isPlayerTurn();
+        return false;
+    }
+
+    // 当前颜色尚未使用过的棋子字（用于默认选子和 AI 偏好，不再限制落子）
+    function unusedPieces(color) {
+        return PIECES.filter(function (p) { return !hasUsed(color + '_' + p); });
+    }
+
+    // 自动选中当前回合的棋子；优先未用过的字，但全部棋子始终都可以手动选择
+    function selectDefaultPiece(color) {
+        var unused = unusedPieces(color);
+        var piece = unused.length ? unused[0] : PIECES[0];
+        onSelectChess(color + '_' + piece);
+    }
+
+    // 只在轮到本端时自动选子；联机对手回合/人机 AI 回合保持不选中
+    function selectTurnDefault() {
+        if (isLocalTurn()) selectDefaultPiece(currentTurnColor());
+    }
+
+    // 5 种棋子任何时候都可以选择；保留此函数用于清除历史版本可能残留的置灰状态
+    function updatePieceAvailability() {
+        ['black', 'white'].forEach(function (color) {
+            (pieceEls[color] || []).forEach(function (el) {
+                el.classList.remove('disabled');
+            });
+        });
+    }
+
     function onIntersectionClick(e) {
         if (!state.isGamePlaying) return;
+        if (state.mode === 'online' && state.undoRequestPending) {
+            // 请求方等待期间禁止手动落子：否则服务端可能先撤销、再收到这步棋，导致双方棋盘顺序不一致。
+            showStatusBar('悔棋请求正在等待对方处理，请稍候…', 'info');
+            return;
+        }
         if (state.isAiThinking) return;                          // 人机/残局：AI 思考期间忽略点击
         if ((state.mode === 'ai' || state.mode === 'puzzle') && !isPlayerTurn()) return;   // 人机/残局：非玩家回合不能落子
         if (state.mode === 'online' && state.myColor &&
@@ -207,50 +257,80 @@
         }
         state.selectedCell = { row: row, col: col };
         cell.classList.add('selected');
+        // 联机：把当前选中的放置点同步给服务端，供回合超时时优先自动落在这里。
+        if (state.mode === 'online') sendNow({ type: 'select', row: row, col: col });
     }
 
     function placeChess(row, col) {
+        if (!state.isGamePlaying) return;
+        if (state.mode === 'online' && state.undoRequestPending) {
+            showStatusBar('悔棋请求正在等待对方处理，请稍候…', 'info');
+            return;
+        }
+        if (!Number.isInteger(row) || !Number.isInteger(col) ||
+            row < 0 || row >= BOARD_SIZE || col < 0 || col >= BOARD_SIZE) return;
+        if (!state.canPlace[row][col]) return;
+        var chessName = state.selectedChessName;
+        if (typeof chessName !== 'string') return;
+        var color = chessName.substring(0, 5);
+        if (color !== currentTurnColor()) return;
+
+        // 联机：先发服务端，发送失败就不落子，避免本地与服务器棋盘分叉
+        if (state.mode === 'online') {
+            if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+                showStatusBar('连接已断开，无法落子', 'error');
+                return;
+            }
+            // 即使倒计时已经到 0，只要服务端还没有切换回合，就仍然允许玩家落子。
+            // 服务端会在 0 秒后留出短暂窗口，先到的合法落子会取消这次自动落子；
+            // 若自动落子先发生，服务端会拒绝迟到的落子并下发 sync，客户端据此恢复棋盘。
+            try {
+                state.ws.send(JSON.stringify({
+                    type: 'move', row: row, col: col, chessName: chessName
+                }));
+            } catch (e) {
+                showStatusBar('落子发送失败，请检查网络', 'error');
+                return;
+            }
+        }
+
+        clearUndoPreview();   // 新落子会作废待处理的悔棋请求，预览高亮立即失效
         var chess = document.createElement('img');
         chess.className = 'chess';
-        chess.src = chessImage(state.selectedChessName);
-        chess.alt = PIECE_CHAR[state.selectedChessName.split('_')[1]];
+        chess.src = chessImage(chessName);
+        chess.alt = PIECE_CHAR[chessName.split('_')[1]];
         chess.style.left = (BOARD_MARGIN_PCT + col * BOARD_SPACING_PCT) + '%';
         chess.style.top = (BOARD_MARGIN_PCT + row * BOARD_SPACING_PCT) + '%';
         boardEl.appendChild(chess);
 
-        state.boardChesses[row][col] = state.selectedChessName;
+        state.boardChesses[row][col] = chessName;
         state.canPlace[row][col] = false;
         intersectionEls[row][col].classList.remove('selected');
         state.selectedCell = null;
         state.curChessSum++;
-        state.moveHistory.push({ row: row, col: col, name: state.selectedChessName });   // 悔棋步史
+        state.moveHistory.push({ row: row, col: col, name: chessName });   // 悔棋步史
         state.undoBlocked = false;   // 落子后解除“对方拒绝悔棋”的本回合申请限制
+        updatePieceAvailability();
 
         if (state.isEffectOn) {
-            var soundName = state.selectedChessName.substring(6);
+            var soundName = chessName.substring(6);
             playEffect(soundName);
         }
 
-        if (state.mode === 'online' && state.ws) {
-            state.ws.send(JSON.stringify({
-                type: 'move', row: row, col: col, chessName: state.selectedChessName
-            }));
-        }
-
-        var winInfo = isVictory(row, col, state.selectedChessName);
+        var winInfo = isVictory(row, col, chessName);
         if (winInfo) {
             highlightWinning(winInfo.cells);
             // 彩蛋：获胜 5 子恰好按“这谁绷得住”顺序连成，触发结算画面雨
-            gameOver(state.selectedChessName.substring(0, 5), isEggWin(winInfo.cells));
+            gameOver(chessName.substring(0, 5), isEggWin(winInfo.cells));
             return;
         }
-        // 棋盘放满仍无胜负才判平局（双方棋子用完仍可继续落子，只是重复棋子无法再满足“5个不同字”）
+        // 棋盘放满仍无胜负才判平局（棋子可以重复使用，但一线仍须由 5 个不同字组成）
         if (state.curChessSum >= BOARD_SIZE * BOARD_SIZE) {
             gameOver('draw');
             return;
         }
         // 残局挑战：不限制步数，只要玩家先连成五子即挑战成功（白方先成五子或棋盘放满则失败）
-        if (state.mode === 'puzzle' && state.selectedChessName.indexOf(state.myColor) === 0) {
+        if (state.mode === 'puzzle' && chessName.indexOf(state.myColor) === 0) {
             updatePuzzleStatus();
         }
         switchRound();
@@ -263,9 +343,15 @@
 
     function applyOpponentMove(row, col, chessName) {
         if (!state.isGamePlaying) return;
-        if (row < 0 || row >= BOARD_SIZE || col < 0 || col >= BOARD_SIZE) return;
+        if (!Number.isInteger(row) || !Number.isInteger(col) ||
+            row < 0 || row >= BOARD_SIZE || col < 0 || col >= BOARD_SIZE) return;
+        if (typeof chessName !== 'string' ||
+            !/^(black|white)_(zhe|shui|beng|de|zhu)$/.test(chessName)) return;
+        // 以客户端当前回合作为最后一道校验，防止乱序/伪造消息把棋盘弄坏
+        if (chessName.substring(0, 5) !== currentTurnColor()) return;
         if (state.boardChesses[row][col]) return;
 
+        clearUndoPreview();   // 服务端落子会作废待处理的悔棋请求
         var chess = document.createElement('img');
         chess.className = 'chess';
         chess.src = chessImage(chessName);
@@ -278,6 +364,23 @@
         state.canPlace[row][col] = false;
         state.curChessSum++;
         state.moveHistory.push({ row: row, col: col, name: chessName });   // 悔棋步史
+        state.undoRequestPending = false;   // 服务端落子会作废待处理的悔棋请求
+        // 服务端可能替本方自动落子（本回合超时）：落子后服务端会解除本方的悔棋封锁，
+        // 客户端也必须同步解除，否则会出现“服务端允许悔棋、客户端仍提示被拒绝”的不一致。
+        if (state.mode === 'online' && chessName.substring(0, 5) === state.myColor) {
+            state.undoBlocked = false;
+        }
+        updatePieceAvailability();
+
+        // 悔棋确认框还开着时棋盘已经更新（例如回合计时到 0 触发服务端自动落子）：
+        // 旧请求已被服务端作废，收起确认框，避免玩家继续对着失效请求操作。
+        if (pendingConfirmAction === 'undo') {
+            hideConfirmOverlay();
+            pendingConfirmAction = '';
+            pendingUndoColor = '';
+            clearUndoPreview();
+            showStatusBar('棋盘已更新，本次悔棋请求已失效', 'info');
+        }
 
         if (state.isEffectOn) playEffect(chessName.substring(6));
 
@@ -294,6 +397,117 @@
             return;
         }
         switchRound();
+    }
+
+    // 服务端拒绝落子时的权威状态同步：整盘重建，修复“本地已乐观落子但服务端未接受”的分叉。
+    function applyServerStateSync(msg) {
+        if (state.mode !== 'online' || !state.isGamePlaying) return;
+        if (!msg || !msg.code || msg.code !== state.roomCode) return;
+        if (!Array.isArray(msg.board) || msg.board.length !== BOARD_SIZE) return;
+        var nameRe = /^(black|white)_(zhe|shui|beng|de|zhu)$/;
+        var nextBoard = [];
+        for (var r = 0; r < BOARD_SIZE; r++) {
+            var srcRow = msg.board[r];
+            if (!Array.isArray(srcRow) || srcRow.length !== BOARD_SIZE) return;
+            var row = [];
+            for (var c = 0; c < BOARD_SIZE; c++) {
+                var v = srcRow[c];
+                if (v !== null && (typeof v !== 'string' || !nameRe.test(v))) return;
+                row.push(v);
+            }
+            nextBoard.push(row);
+        }
+
+        // 先完整校验，再清空本地棋盘重建，避免半途失败留下更乱的界面
+        boardEl.querySelectorAll('.chess').forEach(function (cs) { cs.remove(); });
+        clearWinningHighlight();
+        if (state.selectedCell && intersectionEls[state.selectedCell.row] &&
+            intersectionEls[state.selectedCell.row][state.selectedCell.col]) {
+            intersectionEls[state.selectedCell.row][state.selectedCell.col].classList.remove('selected');
+        }
+        state.selectedCell = null;
+        state.selectedChessName = '';
+        // 服务端同步后本地已没有选中点，清掉服务端可能残留的选择点，避免影响之后的超时落子。
+        if (state.mode === 'online') sendNow({ type: 'select', clear: true });
+        pieceEls.black.forEach(function (el) { el.classList.remove('selected'); });
+        pieceEls.white.forEach(function (el) { el.classList.remove('selected'); });
+
+        state.boardChesses = nextBoard;
+        state.canPlace = [];
+        state.curChessSum = 0;
+        state.moveHistory = [];
+        for (r = 0; r < BOARD_SIZE; r++) {
+            var canRow = [];
+            for (c = 0; c < BOARD_SIZE; c++) {
+                var name = nextBoard[r][c];
+                canRow.push(!name);
+                if (!name) continue;
+                var chess = document.createElement('img');
+                chess.className = 'chess';
+                chess.src = chessImage(name);
+                chess.alt = PIECE_CHAR[name.split('_')[1]];
+                chess.style.left = (BOARD_MARGIN_PCT + c * BOARD_SPACING_PCT) + '%';
+                chess.style.top = (BOARD_MARGIN_PCT + r * BOARD_SPACING_PCT) + '%';
+                boardEl.appendChild(chess);
+                state.curChessSum++;
+            }
+            state.canPlace.push(canRow);
+        }
+        if (Array.isArray(msg.moves)) {
+            msg.moves.forEach(function (m) {
+                if (!m || !Number.isInteger(m.row) || !Number.isInteger(m.col) ||
+                    m.row < 0 || m.row >= BOARD_SIZE || m.col < 0 || m.col >= BOARD_SIZE) return;
+                if (typeof m.name !== 'string' || !nameRe.test(m.name)) return;
+                state.moveHistory.push({ row: m.row, col: m.col, name: m.name });
+            });
+        }
+        renderUndoPreview();   // 同步重建后恢复待撤销棋子的高亮
+
+        applyRoundTime(msg.roundTime);
+        var left = Number.isInteger(msg.timeLeft) ? msg.timeLeft : state.roundTime;
+        left = Math.max(0, Math.min(state.roundTime, left));
+        state.roundSurplusTime = left;
+        state.lastServerTick = left;
+        state.lastChessSum = state.curChessSum;
+        if (state.timeoutTimer) { clearTimeout(state.timeoutTimer); state.timeoutTimer = null; }
+        state.timeoutPending = false;
+        if (msg.undoCount && typeof msg.undoCount === 'object') {
+            ['black', 'white'].forEach(function (color) {
+                var used = Number(msg.undoCount[color]);
+                if (Number.isInteger(used)) {
+                    state.undoLeft[color] = Math.max(0, 3 - Math.max(0, Math.min(3, used)));
+                }
+            });
+        }
+        if (typeof msg.undoBlocked === 'boolean') state.undoBlocked = msg.undoBlocked;
+        state.isBlackRound = (msg.turn !== 'white');
+
+        // 极端竞态下，同步回来的棋盘可能已经是一方获胜/满盘：本地也必须立即结算，
+        // 否则会停留在“棋盘已赢但还能继续点”的状态。
+        for (r = 0; r < BOARD_SIZE; r++) {
+            for (c = 0; c < BOARD_SIZE; c++) {
+                var syncName = state.boardChesses[r][c];
+                if (!syncName) continue;
+                var syncWin = isVictory(r, c, syncName);
+                if (syncWin) {
+                    highlightWinning(syncWin.cells);
+                    gameOver(syncName.substring(0, 5), isEggWin(syncWin.cells));
+                    return;
+                }
+            }
+        }
+        if (state.curChessSum >= BOARD_SIZE * BOARD_SIZE) {
+            gameOver('draw');
+            return;
+        }
+
+        updateRoundUI();
+        updatePieceAvailability();
+        selectTurnDefault();
+        updateUndoBtn();
+        timerEl.textContent = String(left);
+        timerEl.classList.toggle('warn', left <= 5);
+        showStatusBar(msg.message || '棋盘已与服务器同步，请重新落子', 'error');
     }
 
     // 播放中的音效列表（后台时暂停、前台恢复用）
@@ -425,6 +639,57 @@
         });
     }
 
+    // 按行列找到棋盘上的棋子元素（棋盘用百分比定位，按位置匹配最稳）
+    function findChessElement(row, col) {
+        if (!boardEl) return null;
+        var wantL = BOARD_MARGIN_PCT + col * BOARD_SPACING_PCT;
+        var wantT = BOARD_MARGIN_PCT + row * BOARD_SPACING_PCT;
+        var all = boardEl.querySelectorAll('.chess');
+        for (var i = 0; i < all.length; i++) {
+            if (Math.abs(parseFloat(all[i].style.left) - wantL) < 0.15 &&
+                Math.abs(parseFloat(all[i].style.top) - wantT) < 0.15) {
+                return all[i];
+            }
+        }
+        return null;
+    }
+
+    // 重绘悔棋预览高亮：服务端预览中的棋子加醒目描边/脉冲，棋盘同步重建后也可恢复
+    function renderUndoPreview() {
+        if (!boardEl) return;
+        boardEl.querySelectorAll('.chess.undo-preview').forEach(function (cs) {
+            cs.classList.remove('undo-preview');
+        });
+        (state.undoPreview || []).forEach(function (pos) {
+            var cs = findChessElement(pos.row, pos.col);
+            if (cs) cs.classList.add('undo-preview');
+        });
+    }
+
+    function setUndoPreview(removed) {
+        state.undoPreview = [];
+        var seen = {};
+        if (Array.isArray(removed)) {
+            removed.forEach(function (s) {
+                if (!s || !Number.isInteger(s.row) || !Number.isInteger(s.col) ||
+                    s.row < 0 || s.row >= BOARD_SIZE || s.col < 0 || s.col >= BOARD_SIZE) return;
+                var key = s.row + ',' + s.col;
+                if (seen[key]) return;
+                seen[key] = true;
+                state.undoPreview.push({ row: s.row, col: s.col });
+            });
+        }
+        renderUndoPreview();
+    }
+
+    function clearUndoPreview() {
+        state.undoPreview = [];
+        if (!boardEl) return;
+        boardEl.querySelectorAll('.chess.undo-preview').forEach(function (cs) {
+            cs.classList.remove('undo-preview');
+        });
+    }
+
     function updateRoundUI() {
         if (state.isBlackRound) {
             blackArrowEl.classList.add('active');
@@ -486,12 +751,24 @@
                 roomOverlay.classList.remove('hidden');
                 return;
             }
+            // 房间还没满时不能准备：否则房主会一直卡在等待状态
+            if (!state.roomFull) {
+                showStatusBar('等待对手加入房间后再开始游戏', 'info');
+                return;
+            }
+            if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+                showStatusBar('连接未就绪，请稍后重试', 'error');
+                return;
+            }
+            try {
+                state.ws.send(JSON.stringify({ type: 'ready' }));
+            } catch (e) {
+                showStatusBar('准备失败，请检查网络', 'error');
+                return;
+            }
             startBtn.style.display = 'none';
             timerEl.textContent = '--';
             timerEl.classList.remove('warn', 'white-turn');
-            if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-                state.ws.send(JSON.stringify({ type: 'ready' }));
-            }
             showStatusBar('已准备，等待对方准备…', 'info');
             return;
         }
@@ -500,6 +777,25 @@
 
     function beginGame() {
         startBtn.style.display = 'none';
+        stopEggRain();
+        stopConfetti();
+        // 开局时收起上一阶段可能残留的浮层/确认框，避免挡住棋盘或按钮。
+        // 服务端在 gameStart 时已清空 pending 请求，这里同步清空本地待处理状态即可。
+        victoryOverlay.classList.add('hidden');
+        hideConfirmOverlay();
+        popupOverlay.classList.add('hidden');
+        recordsOverlay.classList.add('hidden');
+        timeOverlay.classList.add('hidden');
+        chatOverlay.classList.add('hidden');
+        roomOverlay.classList.add('hidden');
+        if (puzzleOverlay) puzzleOverlay.classList.add('hidden');
+        clearChatBubbles();
+        clearUndoPreview();
+        pendingConfirmAction = '';
+        pendingUndoColor = '';
+        pendingTimeValue = 0;
+        pendingTimeColor = '';
+        hideStatusBar();
         state.isGamePlaying = true;
         state.roundSurplusTime = state.roundTime;
         state.isBlackRound = true;
@@ -509,9 +805,14 @@
         state.selectedCell = null;
         state.undoLeft = { black: 3, white: 3 };   // 每局重置悔棋次数（黑/白各自计数）
         state.undoBlocked = false;    // 每局重置悔棋申请限制
+        state.undoRequestPending = false;
         state.moveHistory = [];       // 每局清空步史
-        state.aiTimer = null;
+        state.timeoutPending = false;
+        state.lastServerTick = 0;
         state.isAiThinking = false;
+        if (state.timeoutTimer) { clearTimeout(state.timeoutTimer); state.timeoutTimer = null; }
+        if (state.timerId) { cancelAnimationFrame(state.timerId); state.timerId = null; }
+        if (state.aiTimer) { clearTimeout(state.aiTimer); state.aiTimer = null; }
         updateUndoBtn();
 
         // 认输按钮：人机/联机/残局对局中显示，本地对局不显示（同一界面两个玩家，没有认输对象）；
@@ -520,14 +821,15 @@
         surrenderBtn.textContent = (state.mode === 'puzzle') ? '放弃' : '认输';
 
         if (state.boardChesses.length === 0) initBoardData();
+        updatePieceAvailability();
         updateRoundUI();
-        if (state.mode === 'local' || state.myColor === 'black') {
-            onSelectChess('black_zhe');
-        }
+        state.lastTimestamp = performance.now();
+        selectTurnDefault();
         if (state.mode === 'online') {
             // 联机：计时由服务端 tick 驱动，开局后隐藏准备提示条
             hideStatusBar();
             roomOverlay.classList.add('hidden');
+            state.lastServerTick = state.roundTime;   // 首个 tick 到达前先视为满时间
             timerEl.classList.remove('warn', 'white-turn');
             timerEl.textContent = String(state.roundTime);
         } else if (state.mode === 'puzzle') {
@@ -535,9 +837,7 @@
             timerEl.classList.remove('warn', 'white-turn');
             timerEl.textContent = '--';
         } else {
-            // 本地：客户端自计时
-            state.lastTimestamp = performance.now();
-            if (state.timerId) cancelAnimationFrame(state.timerId);
+            // 本地/人机：客户端自计时
             state.timerId = requestAnimationFrame(tick);
         }
 
@@ -551,21 +851,27 @@
 
     // 落子成功后切换回合（本地与联机统一走这里，不再依赖倒计时触发）
     function switchRound() {
+        // 回合已经切换：取消上一回合残留的超时自动落子，避免玩家刚落子又被旧定时器再落一子
+        if (state.timeoutTimer) { clearTimeout(state.timeoutTimer); state.timeoutTimer = null; }
+        state.timeoutPending = false;
         state.lastChessSum = state.curChessSum;
         state.isBlackRound = !state.isBlackRound;
         state.roundSurplusTime = state.roundTime;
+        state.lastTimestamp = performance.now();
+        if (state.mode === 'online') state.lastServerTick = state.roundTime;   // 服务端落子后会重置计时
+        if (state.selectedCell) {
+            intersectionEls[state.selectedCell.row][state.selectedCell.col].classList.remove('selected');
+            state.selectedCell = null;
+        }
         updateRoundUI();
         pieceEls.black.forEach(function (el) { el.classList.remove('selected'); });
         pieceEls.white.forEach(function (el) { el.classList.remove('selected'); });
-        if (state.isBlackRound) {
-            if (state.mode === 'local' || state.myColor === 'black') onSelectChess('black_zhe');
-        } else {
-            if (state.mode === 'local' || state.myColor === 'white') onSelectChess('white_zhe');
-        }
+        updatePieceAvailability();
+        selectTurnDefault();
     }
 
     /* ---------- 人机对战 AI（全新模式）：AI 执玩家反色，启发式评分选点 ----------
-       评分思路：对每个空交叉点 × 每颗未用的 AI 棋子打分，取最高分落子。
+       评分思路：对每个空交叉点 × 每种 AI 棋子打分，取最高分落子。
        分数 = 进攻分（把该子放此处后能连成的“不同棋子”最长序列越长分越高，连成5个即胜）
              + 防守分（对方在附近连成的潜在序列越长越要堵）× 防守权重
              + 中心分（越靠近棋盘中心越容易往多方向发展）
@@ -787,21 +1093,82 @@
     // 人机/残局：AI 执子颜色（玩家反色）
     function aiColor() { return state.aiPlayerColor === 'black' ? 'white' : 'black'; }
 
+    // 找出落子后能立即连成 5 个不同字的点（AI 进攻优先）
+    function findImmediateWin(color, pieces) {
+        for (var r = 0; r < BOARD_SIZE; r++) {
+            for (var c = 0; c < BOARD_SIZE; c++) {
+                if (!state.canPlace[r][c]) continue;
+                for (var i = 0; i < pieces.length; i++) {
+                    var name = color + '_' + pieces[i];
+                    for (var d = 0; d < DIR_PAIRS.length; d++) {
+                        if (lineLen(r, c, name, DIR_PAIRS[d][0], DIR_PAIRS[d][1], color) >= 5) {
+                            return { r: r, c: c, p: pieces[i] };
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    // 找出对方下一手能立即连成五子的点，必须提前堵住
+    function findImmediateBlock(color) {
+        var pieces = PIECES.slice();   // 任何字都可以重复落子，堵点也必须按全部 5 种字检查
+        for (var r = 0; r < BOARD_SIZE; r++) {
+            for (var c = 0; c < BOARD_SIZE; c++) {
+                if (!state.canPlace[r][c]) continue;
+                for (var i = 0; i < pieces.length; i++) {
+                    var name = color + '_' + pieces[i];
+                    for (var d = 0; d < DIR_PAIRS.length; d++) {
+                        if (lineLen(r, c, name, DIR_PAIRS[d][0], DIR_PAIRS[d][1], color) >= 5) {
+                            return { r: r, c: c };
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
     function aiMove() {
         var aiName = aiColor() + '_';
-        var unused = PIECES.filter(function (p) { return !hasUsed(aiName + p); });
-        if (!unused.length) {
-            // AI 的 5 个棋子都已用过：仍必须落子（可重复使用棋子），
-            // 评分函数会自然避免把重复子放进会破坏成型的连线里
-            unused = PIECES.slice();
+        // 所有字都可以重复使用；排序只是让 AI 优先尝试还没用过的字，
+        // 并非落子限制，必要时它仍会使用已出现过的字完成进攻或防守。
+        var pieceOrder = PIECES.slice().sort(function (a, b) {
+            var ua = hasUsed(aiName + a) ? 1 : 0;
+            var ub = hasUsed(aiName + b) ? 1 : 0;
+            return ua - ub;
+        });
+
+        // 1) 自己能一步赢：直接赢，不要因为难度/随机而错过
+        var winMove = findImmediateWin(aiColor(), pieceOrder);
+        if (winMove) {
+            state.selectedChessName = aiName + winMove.p;
+            placeChess(winMove.r, winMove.c);
+            return;
         }
+
+        // 2) 对方下一步能赢：优先堵住（块点选一个对 AI 评分最高的落子）
+        var blockMove = findImmediateBlock(state.aiPlayerColor);
+        if (blockMove) {
+            var bestP = pieceOrder[0];
+            var bestScore = -Infinity;
+            for (var bi = 0; bi < pieceOrder.length; bi++) {
+                var s = aiScore(blockMove.r, blockMove.c, pieceOrder[bi]);
+                if (s > bestScore) { bestScore = s; bestP = pieceOrder[bi]; }
+            }
+            state.selectedChessName = aiName + bestP;
+            placeChess(blockMove.r, blockMove.c);
+            return;
+        }
+
         var cfg = AI_LEVELS[activeAiLevel()];
         var candidates = [];   // {r, c, p, score}
         for (var r = 0; r < BOARD_SIZE; r++) {
             for (var c = 0; c < BOARD_SIZE; c++) {
                 if (!state.canPlace[r][c]) continue;
-                for (var i = 0; i < unused.length; i++) {
-                    candidates.push({ r: r, c: c, p: unused[i], score: aiScore(r, c, unused[i]) });
+                for (var i = 0; i < pieceOrder.length; i++) {
+                    candidates.push({ r: r, c: c, p: pieceOrder[i], score: aiScore(r, c, pieceOrder[i]) });
                 }
             }
         }
@@ -894,6 +1261,18 @@
     // 本地模式：客户端自计时（rAF）。联机模式计时由服务端每秒推送 tick，不启动 rAF。
     function tick(timestamp) {
         if (!state.isGamePlaying) return;
+        // 页面在后台时暂停本地计时，回到前台由 visibilitychange 重置基准
+        if (document.hidden) {
+            state.lastTimestamp = timestamp;
+            state.timerId = requestAnimationFrame(tick);
+            return;
+        }
+        // 人机模式 AI 思考期间暂停玩家计时，避免归零后替 AI 落子或误落玩家的子
+        if (state.mode === 'ai' && !isPlayerTurn()) {
+            state.lastTimestamp = timestamp;
+            state.timerId = requestAnimationFrame(tick);
+            return;
+        }
         var dt = (timestamp - state.lastTimestamp) / 1000;
         state.lastTimestamp = timestamp;
         state.roundSurplusTime -= dt;
@@ -904,16 +1283,17 @@
             timerEl.classList.add('warn');
             if (!state.timeoutPending) {
                 state.timeoutPending = true;
-                setTimeout(function () {
+                if (state.timeoutTimer) clearTimeout(state.timeoutTimer);
+                state.timeoutTimer = setTimeout(function () {
+                    state.timeoutTimer = null;
                     state.timeoutPending = false;
                     if (!state.isGamePlaying) return;
                     if (state.roundSurplusTime > 0) return;   // 玩家已在归零后落子，回合已重置
-                    if (state.lastChessSum === state.curChessSum) {
-                        if (state.selectedCell) {
-                            placeChess(state.selectedCell.row, state.selectedCell.col);
-                        } else {
-                            autoPlace();
-                        }
+                    if (state.mode === 'ai' && !isPlayerTurn()) return;
+                    if (state.selectedCell) {
+                        placeChess(state.selectedCell.row, state.selectedCell.col);
+                    } else {
+                        autoPlace();
                     }
                 }, 1000);
             }
@@ -931,38 +1311,24 @@
         state.timerId = requestAnimationFrame(tick);
     }
 
-    // 联机模式：收到服务端权威计时 tick
+    // 联机模式：收到服务端权威计时 tick。
+    // 归零后的自动落子完全由服务端负责，客户端只负责显示，避免双端同时自动落子造成棋盘分叉。
     function onServerTick(t) {
         if (!state.isGamePlaying) return;
-        state.lastServerTick = t;
-        timerEl.textContent = String(Math.max(0, t));
-        timerEl.classList.toggle('warn', t <= 5);
-        if (t <= 0) {
-            // 服务端时钟到 0：先保持显示 0 约 1 秒，当前回合方若未落子再系统自动落子
-            // （否则立即自动落子会让“0”刚显示就被新回合 20 覆盖，用户看不到归零）
-            if (!state.timeoutPending) {
-                state.timeoutPending = true;
-                setTimeout(function () {
-                    state.timeoutPending = false;
-                    if (!state.isGamePlaying) return;
-                    if (state.lastServerTick > 0) return;   // 归零期间已有落子，新回合已开始
-                    if (state.lastChessSum === state.curChessSum) {
-                        var isMyTurn = state.myColor && ((state.isBlackRound && state.myColor === 'black') ||
-                            (!state.isBlackRound && state.myColor === 'white'));
-                        if (isMyTurn) {
-                            if (state.selectedCell) {
-                                placeChess(state.selectedCell.row, state.selectedCell.col);
-                            } else {
-                                autoPlace();
-                            }
-                        }
-                    }
-                }, 1000);
-            }
-        }
+        var value = Number(t);
+        if (!Number.isFinite(value)) return;
+        state.lastServerTick = value;
+        timerEl.textContent = String(Math.max(0, value));
+        timerEl.classList.toggle('warn', value <= 5);
     }
 
     function autoPlace() {
+        var color = currentTurnColor();
+        // 选中的棋子颜色不对（例如悔棋/残局初始局面）时，先自动换成当前回合的棋子。
+        if (!state.selectedChessName || state.selectedChessName.substring(0, 5) !== color) {
+            selectDefaultPiece(color);
+        }
+        if (!state.selectedChessName) return;
         for (var r = 0; r < BOARD_SIZE; r++) {
             for (var c = 0; c < BOARD_SIZE; c++) {
                 if (state.canPlace[r][c]) {
@@ -1046,11 +1412,15 @@
         openRecords();   // 清空后立即刷新显示
     }
 
-    // winner: 'black' | 'white' | 'draw' | 'opponentLeft'
+    // winner: 'black' | 'white' | 'draw' | 'opponentLeft' | 'disconnect'
     function gameOver(winner, isEgg) {
+        // 防止 AI/服务端/超时/认输几乎同时结算导致重复弹窗、重复计分、重复换色
+        if (!state.isGamePlaying) return;
         state.isGamePlaying = false;
         state.timeoutPending = false;
-        recordResult(winner);   // 战绩统计：每局正常结束时记录一次（残局不计入战绩）
+        state.undoRequestPending = false;
+        if (state.timeoutTimer) { clearTimeout(state.timeoutTimer); state.timeoutTimer = null; }
+        if (winner !== 'disconnect') recordResult(winner);   // 断线不计入胜负战绩
         if (state.timerId) { cancelAnimationFrame(state.timerId); state.timerId = null; }
         if (state.aiTimer) { clearTimeout(state.aiTimer); state.aiTimer = null; }   // 取消尚未落子的 AI 思考
         state.isAiThinking = false;
@@ -1067,6 +1437,18 @@
         intersectionEls.forEach(function (row) {
             row.forEach(function (el) { el.classList.remove('selected'); });
         });
+        // 结算时关闭可能压在上面的弹窗，避免两个浮层互相遮挡/按钮点不到
+        hideConfirmOverlay();
+        popupOverlay.classList.add('hidden');
+        recordsOverlay.classList.add('hidden');
+        chatOverlay.classList.add('hidden');
+        timeOverlay.classList.add('hidden');
+        clearChatBubbles();
+        clearUndoPreview();
+        pendingConfirmAction = '';
+        pendingUndoColor = '';
+        pendingTimeValue = 0;
+        pendingTimeColor = '';
 
         var tip, image, isWin = true;
         if (state.mode === 'puzzle') {
@@ -1088,6 +1470,10 @@
         } else if (winner === 'opponentLeft') {
             tip = '对手已退出，你赢了!';
             image = '../Resources/victory.jpg';
+        } else if (winner === 'disconnect') {
+            tip = '连接已断开，对局结束';
+            image = '../Resources/defeat.jpg';
+            isWin = false;
         } else if (state.mode === 'online') {
             isWin = state.myColor === winner;
             tip = isWin ? '你赢了!' : '你输了!';
@@ -1104,7 +1490,7 @@
 
         victoryTip.textContent = tip;
         victoryImage.src = image;
-        restartBtn.style.display = (winner === 'opponentLeft') ? 'none' : '';
+        restartBtn.style.display = (winner === 'opponentLeft' || winner === 'disconnect') ? 'none' : '';
         restartBtn.textContent = (state.mode === 'puzzle') ? '重试' : '再来一局';
         if (state.isEffectOn) playEffect(isWin ? 'victory' : 'defeat');
         // 获胜动画（彩带）：只有本端玩家获胜才播放；输棋/平局/挑战失败不播放
@@ -1116,14 +1502,12 @@
         // 本地结算下方按钮为“返回”，联机为“退出房间”，残局为“选择残局”（对局结束后不在游戏中）
         backBtn.textContent = (state.mode === 'online') ? '退出房间' : (state.mode === 'puzzle' ? '选择残局' : '返回');
 
-        // 联机结算：通知服务端停止计时（房间保留，可再来一局）；
-        // 正常分出胜负/平局后双方交换角色（对齐原版 isBlackRole = !isBlackRole），服务端只分配一次角色
-        if (state.mode === 'online') {
+        // 联机结算：通知服务端停止计时（房间保留，可再来一局）。
+        // 颜色交换由服务端在下一局 ready 时统一完成，客户端不再自行交换，
+        // 避免“偶数局认输/结算胜方判断相反”的问题。
+        if (state.mode === 'online' && winner !== 'opponentLeft' && winner !== 'disconnect') {
             if (state.ws && state.ws.readyState === WebSocket.OPEN) {
                 try { state.ws.send(JSON.stringify({ type: 'gameOver' })); } catch (e) {}
-            }
-            if (winner !== 'opponentLeft') {
-                state.myColor = (state.myColor === 'black') ? 'white' : 'black';
             }
         }
         // 人机结算：每局结束玩家与 AI 交换执子颜色（再来一局即换角色）；认输/胜负/平局都交换
@@ -1136,10 +1520,13 @@
     }
 
     function spawnConfetti() {
+        stopConfetti();
+        var token = confettiToken;
         var colors = ['#ffd54f', '#ff7043', '#66bb6a', '#42a5f5', '#ec407a', '#ab47bc'];
         for (var i = 0; i < 60; i++) {
             (function (i) {
                 setTimeout(function () {
+                    if (token !== confettiToken) return;   // 已离开结算画面：不再生成残留彩带
                     var c = document.createElement('div');
                     c.className = 'confetti';
                     c.style.left = Math.random() * 100 + 'vw';
@@ -1152,6 +1539,13 @@
                 }, i * 30);
             })(i);
         }
+    }
+
+    var confettiToken = 0;
+
+    function stopConfetti() {
+        confettiToken++;
+        document.querySelectorAll('.confetti').forEach(function (el) { el.remove(); });
     }
 
     var eggTimer = null;
@@ -1183,6 +1577,8 @@
 
     function cleanBoard() {
         stopEggRain();   // 玩家点击按钮离开结算画面时立即停掉彩蛋雨
+        stopConfetti();
+        clearChatBubbles();
         // 防御：从未开局时棋盘数据数组为空，先初始化成 15x15，否则下方循环会抛错，
         // 导致“开始游戏”按钮等状态无法恢复（曾导致准备/结算后按钮消失、卡在准备状态）
         if (!state.boardChesses || state.boardChesses.length !== BOARD_SIZE) initBoardData();
@@ -1196,23 +1592,40 @@
         }
         boardEl.querySelectorAll('.chess').forEach(function (cs) { cs.remove(); });
         clearWinningHighlight();
+        clearUndoPreview();
         victoryOverlay.classList.add('hidden');
-        confirmOverlay.classList.add('hidden');
+        hideConfirmOverlay();
+        popupOverlay.classList.add('hidden');
+        recordsOverlay.classList.add('hidden');
+        chatOverlay.classList.add('hidden');
+        timeOverlay.classList.add('hidden');
         hideStatusBar();
         startBtn.style.display = '';
         restartBtn.style.display = '';
         surrenderBtn.style.display = 'none';
+        state.isGamePlaying = false;
         state.undoLeft = { black: 3, white: 3 };   // 回到主界面时恢复悔棋次数（黑/白各自）
         state.undoBlocked = false;    // 同时解除悔棋申请限制
+        state.undoRequestPending = false;
         state.moveHistory = [];
-        state.aiTimer = null;
+        state.curChessSum = 0;
+        state.lastChessSum = 0;
+        if (state.timeoutTimer) { clearTimeout(state.timeoutTimer); state.timeoutTimer = null; }
+        if (state.timerId) { cancelAnimationFrame(state.timerId); state.timerId = null; }
+        if (state.aiTimer) { clearTimeout(state.aiTimer); state.aiTimer = null; }
         state.isAiThinking = false;
         state.puzzleFailReason = '';  // 残局失败原因清零
+        state.timeoutPending = false;
+        state.lastTimestamp = 0;
+        state.lastServerTick = 0;
+        pendingConfirmAction = '';
+        pendingUndoColor = '';
+        pendingTimeValue = 0;
+        pendingTimeColor = '';
         updateUndoBtn();
         state.selectedChessName = '';
         state.selectedCell = null;
         state.roundSurplusTime = state.roundTime;
-        state.timeoutPending = false;
         blackArrowEl.classList.remove('active');
         whiteArrowEl.classList.remove('active');
         roundLabelEl.textContent = '----';   // 不在对局中：回合标签显示 "----"
@@ -1225,6 +1638,7 @@
         });
         pieceEls.black.forEach(function (el) { el.classList.remove('selected'); });
         pieceEls.white.forEach(function (el) { el.classList.remove('selected'); });
+        updatePieceAvailability();
     }
 
     /* ---------- 悔棋（黑/白各自 3 次）与回合时间设置 ---------- */
@@ -1268,17 +1682,22 @@
 
     // 撤销后把回合交给 color（'black'/'white'）重新落子
     function setTurnAfterUndo(color) {
+        if (state.timeoutTimer) { clearTimeout(state.timeoutTimer); state.timeoutTimer = null; }
+        state.timeoutPending = false;
         state.isBlackRound = (color === 'black');
         state.roundSurplusTime = state.roundTime;
         state.lastChessSum = state.curChessSum;   // 撤销后超时判断基准同步
+        state.lastTimestamp = performance.now();
+        if (state.mode === 'online') state.lastServerTick = state.roundTime;   // 服务端撤销后会重置计时
         updateRoundUI();
         pieceEls.black.forEach(function (el) { el.classList.remove('selected'); });
         pieceEls.white.forEach(function (el) { el.classList.remove('selected'); });
-        if (state.isBlackRound) {
-            if (state.mode === 'local' || state.myColor === 'black') onSelectChess('black_zhe');
-        } else {
-            if (state.mode === 'local' || state.myColor === 'white') onSelectChess('white_zhe');
+        if (state.selectedCell) {
+            intersectionEls[state.selectedCell.row][state.selectedCell.col].classList.remove('selected');
+            state.selectedCell = null;
         }
+        updatePieceAvailability();
+        selectTurnDefault();
     }
 
     // 本地/人机：直接悔棋
@@ -1286,10 +1705,16 @@
     // 人机 = 撤回玩家最后一步及其后的 AI 应对步，消耗玩家颜色的次数，回合交还玩家。
     function undoLocal() {
         var last = state.moveHistory.length ? state.moveHistory[state.moveHistory.length - 1] : null;
-        var undoColor = (state.mode === 'ai') ? state.aiPlayerColor : (last ? last.name.substring(0, 5) : '');
-        var undoName = (state.mode === 'local' && undoColor === 'black') ? '黑方' : (state.mode === 'local' ? '白方' : '你');
-        if (last && (state.undoLeft[undoColor] || 0) <= 0) { showPopup('提示', undoName + '悔棋次数已用完'); return; }
         if (!last) { showPopup('提示', '还没有可悔的棋'); return; }
+        // 人机：玩家执白时 AI 会先手落第一子。此时若悔棋，没有玩家落子可回退，
+        // 回合会被错误地交给 AI；直接提示玩家先落子，避免白白消耗悔棋次数。
+        if (state.mode === 'ai' && last.name.indexOf(aiColor()) === 0 && state.moveHistory.length === 1) {
+            showPopup('提示', 'AI 先手，请先落子后再悔棋');
+            return;
+        }
+        var undoColor = (state.mode === 'ai') ? state.aiPlayerColor : last.name.substring(0, 5);
+        var undoName = (state.mode === 'local' && undoColor === 'black') ? '黑方' : (state.mode === 'local' ? '白方' : '你');
+        if ((state.undoLeft[undoColor] || 0) <= 0) { showPopup('提示', undoName + '悔棋次数已用完'); return; }
         var removed = [];
         last = state.moveHistory.pop();
         removed.push(last);
@@ -1313,12 +1738,22 @@
 
     function onUndoClick() {
         if (!state.isGamePlaying) { showPopup('提示', '对局中才能悔棋'); return; }
+        if (!confirmOverlay.classList.contains('hidden')) return;   // 先处理已有确认框，避免叠加
         if (state.mode === 'online') {
             if (!state.onlineConnected) return;
+            if (state.undoRequestPending) {
+                showStatusBar('悔棋请求正在等待对方处理，请稍候…', 'info');
+                return;
+            }
             if ((state.undoLeft[state.myColor] || 0) <= 0) { showPopup('提示', '悔棋次数已用完'); return; }
             if (state.undoBlocked) { showPopup('提示', '对方已拒绝本次悔棋，请先落子后再申请'); return; }
+            if (!sendNow({ type: 'undoRequest' })) {
+                showStatusBar('连接已断开，无法发送悔棋请求', 'error');
+                return;
+            }
+            // 服务端会在接受/拒绝后回执；先本地锁住落子，避免“悔棋请求还在路上，自己又落了一子”
+            state.undoRequestPending = true;
             showStatusBar('已发送悔棋请求，等待对方同意…', 'info');
-            try { state.ws.send(JSON.stringify({ type: 'undoRequest' })); } catch (e) {}
             return;
         }
         undoLocal();
@@ -1326,8 +1761,17 @@
 
     function onTimeClick() {
         if (state.isGamePlaying) { showPopup('提示', '对局中无法修改回合时间'); return; }
+        if (!confirmOverlay.classList.contains('hidden')) return;   // 先处理已有确认框
         timeInput.value = state.roundTime;
         timeOverlay.classList.remove('hidden');
+    }
+
+    // 服务端下发的房间计时统一走这里，保证按钮文案与 state 同步
+    function applyRoundTime(t) {
+        var v = Number(t);
+        if (!Number.isInteger(v) || v < 5 || v > 60) return;
+        state.roundTime = v;
+        timeBtn.textContent = '计时：' + v + '秒';
     }
 
     function confirmTimeOk() {
@@ -1342,8 +1786,11 @@
             pendingTimeValue = v;
             pendingTimeColor = state.myColor || '';
             state.iTimeRequester = true;   // 本次计时修改由我发起
+            if (!sendNow({ type: 'timeRequest', time: v })) {
+                showStatusBar('连接已断开，无法发送计时修改请求', 'error');
+                return;
+            }
             showStatusBar('已发送计时修改请求，等待对方同意…', 'info');
-            try { state.ws.send(JSON.stringify({ type: 'timeRequest', time: v })); } catch (e) {}
         } else {
             state.roundTime = v;
             timeBtn.textContent = '计时：' + v + '秒';
@@ -1448,6 +1895,7 @@
     function onSurrenderClick() {
         if (!state.isGamePlaying) return;
         if (state.mode === 'local') return;
+        if (!confirmOverlay.classList.contains('hidden')) return;   // 已有确认框时不覆盖
         pendingConfirmAction = 'surrender';
         if (state.mode === 'ai') {
             confirmTitle.textContent = '确认认输吗?';
@@ -1461,6 +1909,7 @@
         }
         confirmOk.textContent = (state.mode === 'puzzle') ? '确认放弃' : '确认认输';
         confirmCancel.textContent = '取消';
+        confirmOverlay.classList.remove('undo-confirm');
         confirmOverlay.classList.remove('hidden');
     }
 
@@ -1485,6 +1934,7 @@
         confirmContent.textContent = '如果你现在退出房间，视为认输，对手将直接获胜。';
         confirmOk.textContent = '确认退出';
         confirmCancel.textContent = '取消';
+        confirmOverlay.classList.remove('undo-confirm');
         confirmOverlay.classList.remove('hidden');
     }
 
@@ -1495,6 +1945,7 @@
         confirmContent.textContent = '结束本局后，当前对局进度将被清空。';
         confirmOk.textContent = '确认结束';
         confirmCancel.textContent = '取消';
+        confirmOverlay.classList.remove('undo-confirm');
         confirmOverlay.classList.remove('hidden');
     }
 
@@ -1505,6 +1956,7 @@
         confirmContent.textContent = '退出后将返回残局列表，当前进度不保留。';
         confirmOk.textContent = '确认退出';
         confirmCancel.textContent = '取消';
+        confirmOverlay.classList.remove('undo-confirm');
         confirmOverlay.classList.remove('hidden');
     }
 
@@ -1518,6 +1970,12 @@
             state.isAiThinking = false;
         }
         // 只要还在房间里就通知服务器离开（无论是否在对局中），避免房间残留占位
+        if (state.mode === 'online') {
+            // 标记退出：忽略仍在途的 created/joined/start 响应，避免退出后又被拉回房间
+            state.exitPending = true;
+            clearPendingRoomRequests();
+            setRoomButtonsBusy(false);
+        }
         if (state.mode === 'online' && state.ws &&
             state.ws.readyState === WebSocket.OPEN && state.roomCode) {
             try { state.ws.send(JSON.stringify({ type: 'leave' })); } catch (e) {}
@@ -1580,6 +2038,12 @@
         }
         // 切换模式离开联机时，若正在匹配对手则先取消匹配（静默，不打断）
         if (state.matching && mode !== 'online') cancelMatch(true);
+        if (mode !== 'online') {
+            clearPendingRoomRequests();
+            setRoomButtonsBusy(false);
+        } else {
+            state.exitPending = false;   // 重新进入联机：允许接收新的房间响应
+        }
         state.mode = mode;
         localModeBtn.classList.toggle('active', mode === 'local');
         aiModeBtn.classList.toggle('active', mode === 'ai');
@@ -1634,7 +2098,10 @@
     function updateChatBtn() {
         var show = (state.mode === 'online' && state.onlineConnected && state.roomFull);
         chatBtn.style.display = show ? '' : 'none';
-        if (!show) chatOverlay.classList.add('hidden');   // 不在联机场景时收起聊天面板
+        if (!show) {
+            chatOverlay.classList.add('hidden');   // 不在联机场景时收起聊天面板
+            clearChatBubbles();                    // 同时清掉残留的浮动聊天消息
+        }
     }
 
     function openChatPanel() {
@@ -1646,16 +2113,36 @@
         chatLogEl.innerHTML = '';
         state.chatLog.forEach(function (m) {
             var d = document.createElement('div');
-            d.className = 'chat-msg ' + (m.who === 'me' ? 'me' : 'opp');
-            d.textContent = (m.who === 'me' ? '我：' : '对方：') + m.text;
+            var isMe = m.who === 'me';
+            d.className = 'chat-msg ' + (isMe ? 'me' : 'opp');
+            // 明确标出发言方：己方绿底“我”，对方棕底“对方”，避免双方消息混淆
+            var author = document.createElement('span');
+            author.className = 'chat-author ' + (isMe ? 'me' : 'opp');
+            author.textContent = isMe ? '我' : '对方';
+            var content = document.createElement('span');
+            content.className = 'chat-text';
+            content.textContent = m.text;
+            d.appendChild(author);
+            d.appendChild(content);
             chatLogEl.appendChild(d);
         });
         chatLogEl.scrollTop = chatLogEl.scrollHeight;
     }
 
     function sendChat(text) {
-        if (!state.onlineConnected || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-        try { state.ws.send(JSON.stringify({ type: 'chat', text: text })); } catch (e) {}
+        if (!state.onlineConnected || !state.ws || state.ws.readyState !== WebSocket.OPEN) {
+            showStatusBar('连接已断开，无法发送聊天', 'error');
+            return false;
+        }
+        try {
+            state.ws.send(JSON.stringify({ type: 'chat', text: text }));
+        } catch (e) {
+            showStatusBar('聊天发送失败，请检查网络', 'error');
+            return false;
+        }
+        // 点击快捷短语并成功发送后立即关闭面板；服务端回执仍会进入聊天记录。
+        chatOverlay.classList.add('hidden');
+        return true;
     }
 
     // 收到聊天消息：echo=我自己刚发出的（服务端回执），否则为对方发言
@@ -1667,16 +2154,39 @@
         setTimeout(function () { playChatVoice(msg.text); }, 200);   // 随后朗读短语语音（同样受音效开关控制）
         if (!chatOverlay.classList.contains('hidden')) {
             renderChatLog();               // 面板开着：直接刷新列表
-        } else if (who === 'opp') {
-            showChatBubble('对方：' + msg.text);   // 面板关着：用浮动气泡提示
+        } else {
+            // 面板关着：无论己方还是对方都显示浮动气泡，明确标出发言方
+            showChatBubble((who === 'me' ? '我：' : '对方：') + msg.text, who);
         }
     }
 
-    function showChatBubble(text) {
-        chatBubble.textContent = text;
-        chatBubble.classList.remove('hidden');
-        if (chatBubbleTimer) clearTimeout(chatBubbleTimer);
-        chatBubbleTimer = setTimeout(function () { chatBubble.classList.add('hidden'); }, 3200);
+    // 清空所有浮动聊天消息；切换房间/开局/结算时调用，避免旧消息残留
+    function clearChatBubbles() {
+        if (!chatBubbles) return;
+        Array.prototype.slice.call(chatBubbles.children).forEach(function (el) {
+            if (el._bubbleTimer) { clearTimeout(el._bubbleTimer); el._bubbleTimer = null; }
+            if (el._removeTimer) { clearTimeout(el._removeTimer); el._removeTimer = null; }
+            el.remove();
+        });
+        chatBubbles.innerHTML = '';
+    }
+
+    // 每条聊天独立显示：对方在左、己方在右，逐条向下排列，不会互相覆盖；
+    // 单条自动淡出，不因为新消息到来而覆盖或重置其他消息。
+    function showChatBubble(text, who) {
+        if (!chatBubbles) return;
+        var bubble = document.createElement('div');
+        bubble.className = 'chat-bubble ' + (who === 'me' ? 'me' : 'opp');
+        bubble.textContent = text;
+        chatBubbles.appendChild(bubble);
+        bubble._bubbleTimer = setTimeout(function () {
+            bubble._bubbleTimer = null;
+            bubble.classList.add('leaving');
+            bubble._removeTimer = setTimeout(function () {
+                bubble._removeTimer = null;
+                bubble.remove();
+            }, 260);
+        }, 3800);
     }
 
     /* ---------- 联机随机匹配（无需房间号，由服务器配对） ---------- */
@@ -1688,25 +2198,21 @@
 
     function onMatchClick() {
         if (state.matching) { cancelMatch(false); return; }
-        wsConnect();
+        state.exitPending = false;
+        if (!sendWs({ type: 'match' })) {
+            setMatchBtnState(false);
+            setOnlineStatus('无法连接服务器', 'error');
+            showStatusBar('无法连接服务器', 'error');
+            return;
+        }
         setMatchBtnState(true);
         setOnlineStatus('正在寻找对手，请稍候…', 'success');
-        var payload = { type: 'match' };
-        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-            try { state.ws.send(JSON.stringify(payload)); } catch (e) {}
-        } else if (state.ws) {
-            state.ws.onopen = function () {
-                setOnlineStatus('已连接服务器', 'success');
-                // 连接建立时若已取消匹配（state.matching 被重置）则不再发送，避免“幽灵匹配”
-                if (state.matching) {
-                    try { state.ws.send(JSON.stringify(payload)); } catch (e) {}
-                }
-            };
-        }
     }
 
     // silent=true 时不更新弹窗提示文字（用于切模式/退出时的静默取消）
     function cancelMatch(silent) {
+        // 连接尚未建立时，把队列里的 match 请求取掉，避免取消后仍然匹配成功
+        state.wsQueue = state.wsQueue.filter(function (p) { return p.type !== 'match'; });
         if (state.ws && state.ws.readyState === WebSocket.OPEN) {
             try { state.ws.send(JSON.stringify({ type: 'matchCancel' })); } catch (e) {}
         }
@@ -1714,46 +2220,161 @@
         if (!silent) setOnlineStatus('已取消匹配', '');
     }
 
-    function wsConnect() {
-        if (state.ws) return;
+    // 房间按钮防连点：等待服务端响应期间禁用，避免重复 create/join
+    function setRoomButtonsBusy(busy) {
+        if (createRoomBtn) createRoomBtn.disabled = !!busy;
+        if (joinRoomBtn) joinRoomBtn.disabled = !!busy;
+    }
+
+    // 离开联机界面时清掉尚未发出的建/加房和匹配请求，避免连接建立后“幽灵建角”
+    function clearPendingRoomRequests() {
+        state.wsQueue = state.wsQueue.filter(function (p) {
+            return p.type !== 'create' && p.type !== 'join' && p.type !== 'match';
+        });
+    }
+
+    // 仅在当前连接已打开时发送；不会触发重连，用于取消/拒绝等即时反馈
+    function sendNow(payload) {
+        if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
         try {
-            state.ws = new WebSocket(WS_URL);
+            state.ws.send(JSON.stringify(payload));
+            return true;
         } catch (e) {
-            setOnlineStatus('无法连接服务器', 'error');
-            return;
+            return false;
         }
-        state.ws.onopen = function () { setOnlineStatus('已连接服务器', 'success'); };
-        state.ws.onmessage = function (e) {
+    }
+
+    // 连接建立前把消息排队，统一在 onopen 中按顺序发送，
+    // 避免 create/join/match 各自覆盖 onopen 导致请求丢失。
+    function sendWs(payload) {
+        var ws = wsConnect();
+        if (!ws) return false;
+        if (ws.readyState === WebSocket.OPEN) {
+            try {
+                ws.send(JSON.stringify(payload));
+                return true;
+            } catch (e) {
+                return false;
+            }
+        }
+        if (ws.readyState === WebSocket.CONNECTING) {
+            state.wsQueue.push(payload);
+            return true;
+        }
+        return false;
+    }
+
+    function wsConnect() {
+        if (state.ws && (state.ws.readyState === WebSocket.OPEN ||
+            state.ws.readyState === WebSocket.CONNECTING)) {
+            return state.ws;
+        }
+        if (state.ws) {
+            try { state.ws.close(); } catch (e) {}
+            state.ws = null;
+            // 旧连接已经不可用，之前排队的请求不能再发到新连接上（否则可能幽灵建房/加入）
+            state.wsQueue = [];
+        }
+        var ws;
+        try {
+            ws = new WebSocket(WS_URL);
+        } catch (e) {
+            state.ws = null;
+            state.wsQueue = [];
+            setOnlineStatus('无法连接服务器', 'error');
+            showStatusBar('无法连接服务器', 'error');
+            return null;
+        }
+        state.ws = ws;
+        ws.onopen = function () {
+            if (state.ws !== ws) return;
+            setOnlineStatus('已连接服务器', 'success');
+            var queued = state.wsQueue;
+            state.wsQueue = [];
+            queued.forEach(function (payload) {
+                try { ws.send(JSON.stringify(payload)); } catch (e) {}
+            });
+        };
+        ws.onmessage = function (e) {
+            if (state.ws !== ws) return;
             var msg;
             try { msg = JSON.parse(e.data); } catch (err) { return; }
-            handleWsMessage(msg);
+            try { handleWsMessage(msg); } catch (err) { console.error('WebSocket message error:', err); }
         };
-        state.ws.onclose = function () {
+        ws.onclose = function () {
+            if (state.ws !== ws) return;   // 旧连接的 close 不要影响新连接
+            var wasPlaying = state.isGamePlaying;
+            var wasOnline = state.mode === 'online';
+            var wasRoom = !!(state.onlineConnected || state.roomCode);
+            var victoryOpen = !victoryOverlay.classList.contains('hidden');
             state.ws = null;
+            state.wsQueue = [];
+            state.exitPending = false;
             state.onlineConnected = false;
             state.roomCode = '';
             state.roomFull = false;
+            if (wasOnline) state.myColor = null;
             state.opponentLeft = false;
             setMatchBtnState(false);   // 连接断开：清除匹配中状态
+            setRoomButtonsBusy(false);
             updateChatBtn();
+            if (!wasOnline) return;   // 已切到本地/人机/残局：旧联机连接的关闭不影响当前对局
             setOnlineStatus('连接已断开', 'error');
-            showStatusBar('连接已断开', 'error');
+            if (wasOnline && wasPlaying) {
+                showStatusBar('连接已断开，对局结束', 'error');
+                gameOver('disconnect');
+            } else if (wasOnline && victoryOpen) {
+                // 结算画面中掉线：保留结算画面，但关闭“再来一局”入口
+                state.opponentLeft = true;
+                restartBtn.style.display = 'none';
+                backBtn.textContent = '返回';
+                showStatusBar('连接已断开', 'error');
+            } else if (wasOnline && wasRoom) {
+                // 等待/准备阶段掉线：恢复主界面并重新打开联机弹窗
+                cleanBoard();
+                setOnlineStatus('连接已断开', 'error');
+                showStatusBar('连接已断开，请重新创建或加入房间', 'error');
+                roomOverlay.classList.remove('hidden');
+            } else {
+                showStatusBar('连接已断开', 'error');
+            }
         };
-        state.ws.onerror = function () {
+        ws.onerror = function () {
+            if (state.ws !== ws) return;
+            if (state.mode !== 'online') return;
             setOnlineStatus('服务器连接失败', 'error');
             showStatusBar('服务器连接失败', 'error');
         };
+        return ws;
     }
 
     function handleWsMessage(msg) {
+        // 已切到本地/人机/残局后，旧联机连接上残留的对局消息不能影响当前棋盘。
+        // 建房/加入/开始等消息由各自分支负责回 leave，这里只拦游戏过程消息。
+        if (state.mode !== 'online' && [
+            'move', 'sync', 'tick', 'undoRequest', 'undoRequested', 'undoRequestRejected', 'undoExpired', 'undo', 'undoReject',
+            'timeRequest', 'timeSet', 'timeReject', 'surrender',
+            'opponentLeft', 'chat', 'matching', 'matchCancelled', 'error'
+        ].indexOf(msg.type) !== -1) {
+            return;
+        }
         switch (msg.type) {
             case 'created':
+                if (state.mode !== 'online' || state.exitPending) {
+                    setRoomButtonsBusy(false);
+                    sendNow({ type: 'leave' });
+                    break;
+                }
                 state.roomCode = msg.code;
                 state.onlineConnected = true;
                 state.roomFull = false;   // 房间还没人加入：可重开弹窗、可切回本地
                 state.opponentLeft = false;
+                state.myColor = msg.color || state.myColor;
                 state.chatLog = [];
+                applyRoundTime(msg.roundTime);
+                setRoomButtonsBusy(false);
                 setMatchBtnState(false);   // 创建房间的同时退出匹配（服务端也会移除队列）
+                startBtn.style.display = '';
                 updateChatBtn();
                 // 私密房：房间号与密码一起展示（状态文本可选中复制，方便发给朋友）
                 setOnlineStatus('房间号：' + msg.code +
@@ -1763,31 +2384,49 @@
                 roomPassInput.value = '';
                 break;
             case 'joined':
+                if (state.mode !== 'online' || state.exitPending) {
+                    setRoomButtonsBusy(false);
+                    sendNow({ type: 'leave' });
+                    break;
+                }
                 state.myColor = msg.color;
                 state.roomCode = msg.code || state.roomCode;
                 state.onlineConnected = true;
                 state.roomFull = true;   // 加入即与房主同房：进入联机场景
                 state.opponentLeft = false;
                 state.chatLog = [];
+                applyRoundTime(msg.roundTime);
+                setRoomButtonsBusy(false);
+                setMatchBtnState(false);
+                startBtn.style.display = '';
                 updateChatBtn();
                 // 加入成功即收起弹窗，提示移到游戏界面
                 roomOverlay.classList.add('hidden');
                 showStatusBar('已进入房间 ' + state.roomCode + '，请点击「开始游戏」进行准备', 'info');
                 break;
             case 'start':
-                // 房主收到：对手已加入，收起弹窗并提示准备
+                if (state.mode !== 'online' || state.exitPending) {
+                    sendNow({ type: 'leave' });
+                    break;
+                }
+                // 房主收到：对手已加入，收起弹窗并提示准备。
+                // 校验房间号，忽略旧房间迟到的 start，避免把刚创建的新房间误标成“人已满”。
+                if (!state.roomCode || (msg.code && msg.code !== state.roomCode)) break;
                 state.onlineConnected = true;
                 state.roomFull = true;   // 对手已加入：进入联机场景
                 state.opponentLeft = false;
                 state.chatLog = [];
+                applyRoundTime(msg.roundTime);
+                startBtn.style.display = '';
                 updateChatBtn();
                 roomOverlay.classList.add('hidden');
                 showStatusBar('对手已加入，请点击「开始游戏」进行准备', 'info');
                 break;
             case 'matched':
-                // 极端竞态：匹配成功消息到达时用户已不在联机模式 → 立即退房，避免白占一个房间
-                if (state.mode !== 'online') {
-                    try { state.ws.send(JSON.stringify({ type: 'leave' })); } catch (e) {}
+                // 极端竞态：匹配成功消息到达时用户已取消匹配/不在联机模式 → 立即退房，避免白占一个房间
+                if (state.mode !== 'online' || !state.matching || state.exitPending) {
+                    setMatchBtnState(false);
+                    sendNow({ type: 'leave' });
                     break;
                 }
                 // 随机匹配成功：服务器已建好房间并分配颜色（先等待者执黑，后到者执白）
@@ -1798,11 +2437,23 @@
                 state.roomFull = true;
                 state.opponentLeft = false;
                 state.chatLog = [];
+                applyRoundTime(msg.roundTime);
+                setRoomButtonsBusy(false);
+                startBtn.style.display = '';
                 updateChatBtn();
                 roomOverlay.classList.add('hidden');
                 showStatusBar('匹配成功！请点击「开始游戏」进行准备', 'success');
                 break;
             case 'matching':
+                // 服务端在进入匹配队列前会销毁自己创建的空房间；客户端同步清掉旧房间信息，
+                // 否则取消匹配后会留下一个实际已不存在的房号。
+                if (state.roomCode) {
+                    state.roomCode = '';
+                    state.onlineConnected = false;
+                    state.roomFull = false;
+                    startBtn.style.display = '';
+                    updateChatBtn();
+                }
                 setMatchBtnState(true);
                 setOnlineStatus('正在寻找对手，请稍候…（再次点击“取消匹配”可退出）', 'success');
                 break;
@@ -1814,8 +2465,17 @@
                 onChatMessage(msg);
                 break;
             case 'gameStart':
-                // 首次开局服务端分配角色；之后客户端每局结束自行交换，服务端不再下发
-                if (msg.role) state.myColor = msg.role;
+                if (state.mode !== 'online' || state.exitPending) {
+                    sendNow({ type: 'leave' });
+                    break;
+                }
+                // 只接受当前房间的开局消息；旧房间迟到的 gameStart 不能在新房间里开出一盘“幽灵对局”。
+                if (!state.roomCode || (msg.code && msg.code !== state.roomCode)) break;
+                // 服务端每局都会下发当前执子颜色（下一局会交换），客户端不得再自行换色
+                if (msg.role === 'black' || msg.role === 'white') state.myColor = msg.role;
+                applyRoundTime(msg.roundTime);
+                setRoomButtonsBusy(false);
+                startBtn.style.display = 'none';
                 beginGame();
                 break;
             case 'tick':
@@ -1826,40 +2486,96 @@
                 if (!state.isGamePlaying) break;
                 applyOpponentMove(msg.row, msg.col, msg.chessName);
                 break;
+            case 'sync':
+                applyServerStateSync(msg);
+                break;
             case 'undoRequest':
                 // 对手请求悔棋：弹确认框，同意则由服务端撤销请求方最近一手（必要时连带对方一手）
                 if (!state.isGamePlaying) break;
+                if (!confirmOverlay.classList.contains('hidden')) {
+                    // 已经有确认框（认输/计时等）时不能覆盖，否则按钮会产生歧义；直接拒绝本次请求
+                    sendNow({ type: 'undoReject' });
+                    showStatusBar('当前有确认框待处理，已拒绝悔棋请求', 'error');
+                    break;
+                }
                 pendingConfirmAction = 'undo';
                 pendingUndoColor = msg.fromColor || '';
                 confirmTitle.textContent = '对方请求悔棋';
-                confirmContent.textContent = '是否同意撤销对方的上一步？（若上一手是你落的，会一起撤回）';
+                confirmContent.textContent = '如果同意悔棋，棋盘上高亮状态的棋子会被撤掉。';
                 confirmOk.textContent = '同意';
                 confirmCancel.textContent = '拒绝';
+                setUndoPreview(msg.removed || []);
+                confirmOverlay.classList.add('undo-confirm');
                 confirmOverlay.classList.remove('hidden');
                 break;
+            case 'undoRequested':
+                // 服务端确认已收到我的悔棋请求：从此刻起等待对方处理，期间不允许手动落子
+                if (!state.isGamePlaying) break;
+                state.undoRequestPending = true;
+                setUndoPreview(msg.removed || []);
+                showStatusBar('悔棋请求已发出，等待对方同意；棋盘高亮棋子将被撤掉', 'info');
+                break;
+            case 'undoRequestRejected':
+                state.undoRequestPending = false;
+                clearUndoPreview();
+                showStatusBar(msg.message || '悔棋请求未能发出', 'error');
+                break;
+            case 'undoExpired': {
+                // 悔棋请求已被新落子作废：请求方解除等待，应答方关闭残留确认框
+                var hadUndoPending = state.undoRequestPending || pendingConfirmAction === 'undo';
+                state.undoRequestPending = false;
+                clearUndoPreview();
+                if (pendingConfirmAction === 'undo') {
+                    hideConfirmOverlay();
+                    pendingConfirmAction = '';
+                    pendingUndoColor = '';
+                }
+                if (hadUndoPending) showStatusBar('悔棋请求已失效：棋盘已更新', 'info');
+                break;
+            }
             case 'undo':
                 // 服务端已执行撤销：移除 msg.removed 中列出的棋子（可能一步或两步），
                 // 并把回合交还给请求方
                 if (!state.isGamePlaying) break;
-                (msg.removed || [{ row: msg.row, col: msg.col, name: msg.name }]).forEach(function (s) {
+                state.undoRequestPending = false;
+                clearUndoPreview();
+                var removedList = Array.isArray(msg.removed) ? msg.removed : [];
+                removedList.forEach(function (s) {
+                    if (!s || !Number.isInteger(s.row) || !Number.isInteger(s.col) ||
+                        s.row < 0 || s.row >= BOARD_SIZE || s.col < 0 || s.col >= BOARD_SIZE) return;
                     removeChess(s.row, s.col, s.name);
+                    // 同步清理本地步史，避免之后切模式/重开时残留旧棋
+                    for (var mi = state.moveHistory.length - 1; mi >= 0; mi--) {
+                        if (state.moveHistory[mi].row === s.row && state.moveHistory[mi].col === s.col) {
+                            state.moveHistory.splice(mi, 1);
+                            break;
+                        }
+                    }
                 });
-                setTurnAfterUndo(msg.color || (msg.removed && msg.removed.length ?
-                    (msg.removed[msg.removed.length - 1].name.indexOf('black') === 0 ? 'black' : 'white') : 'black'));
+                setTurnAfterUndo(msg.color || (removedList.length ?
+                    (removedList[removedList.length - 1].name.indexOf('black') === 0 ? 'black' : 'white') : 'black'));
                 if (msg.color) {
                     state.undoLeft[msg.color] = Math.max(0, 3 - (msg.undoCount || 0));
                     updateUndoBtn();
                 }
-                state.undoBlocked = false;   // 悔棋成功：解除本回合申请限制
-                showStatusBar('对方同意悔棋，已撤销' + ((msg.removed || []).length > 1 ? '双方各一步' : '一步'), 'info');
+                state.undoBlocked = (msg.color === state.myColor) ? false : state.undoBlocked;   // 只解除请求方自己的封锁
+                showStatusBar('对方同意悔棋，已撤销' + (removedList.length > 1 ? '双方各一步' : '一步'), 'info');
                 break;
             case 'undoReject':
                 // 对方拒绝悔棋：本次回合不能再申请（落子后解除），防止反复骚扰
+                state.undoRequestPending = false;
+                clearUndoPreview();
                 state.undoBlocked = true;
                 showStatusBar('对方拒绝了悔棋请求，本回合无法再次申请', 'error');
                 break;
             case 'timeRequest':
                 // 对手请求修改回合时间：弹确认框
+                if (!confirmOverlay.classList.contains('hidden')) {
+                    // 与悔棋请求同理：不覆盖已有确认框，直接拒绝
+                    sendNow({ type: 'timeReject' });
+                    showStatusBar('当前有确认框待处理，已拒绝计时修改请求', 'error');
+                    break;
+                }
                 pendingConfirmAction = 'time';
                 pendingTimeValue = msg.time;
                 pendingTimeColor = msg.fromColor || '';
@@ -1868,18 +2584,20 @@
                 confirmContent.textContent = '是否同意将回合时间设为 ' + msg.time + ' 秒？';
                 confirmOk.textContent = '同意';
                 confirmCancel.textContent = '拒绝';
+                confirmOverlay.classList.remove('undo-confirm');
                 confirmOverlay.classList.remove('hidden');
                 break;
             case 'timeSet':
-                state.roundTime = msg.time;
-                timeBtn.textContent = '计时：' + msg.time + '秒';
+                applyRoundTime(msg.time);
                 // 反馈按请求方/对方区分：请求方看到“对方已同意”，对方看到“你已同意”
-                if (state.iTimeRequester) {
-                    showStatusBar('对方已同意修改，回合时间设为 ' + msg.time + ' 秒', 'info');
+                if (msg.solo) {
+                    showStatusBar('回合时间已设为 ' + state.roundTime + ' 秒（下一局生效）', 'info');
+                } else if (state.iTimeRequester) {
+                    showStatusBar('对方已同意修改，回合时间设为 ' + state.roundTime + ' 秒', 'info');
                 } else if (msg.fromColor) {
-                    showStatusBar('你已同意修改，回合时间设为 ' + msg.time + ' 秒', 'info');
+                    showStatusBar('你已同意修改，回合时间设为 ' + state.roundTime + ' 秒', 'info');
                 } else {
-                    showStatusBar('回合时间已设为 ' + msg.time + ' 秒', 'info');
+                    showStatusBar('回合时间已设为 ' + state.roundTime + ' 秒', 'info');
                 }
                 break;
             case 'timeReject':
@@ -1890,6 +2608,8 @@
                 if (state.isGamePlaying) gameOver(msg.winner);
                 break;
             case 'opponentLeft':
+                setMatchBtnState(false);
+                setRoomButtonsBusy(false);
                 state.onlineConnected = false;
                 state.roomCode = '';
                 state.roomFull = false;
@@ -1901,8 +2621,10 @@
                     gameOver('opponentLeft');
                     hideStatusBar();
                 } else if (!victoryOverlay.classList.contains('hidden')) {
-                    // 游戏结算画面中对手退出：不立即踢出，保持结算画面，
-                    // 等玩家点击“再来一局/退出房间”后再退出并提示（对齐原版 isOpponentQuit 标记）
+                    // 游戏结算画面中对手退出：保留结算画面，但关闭已无法使用的“再来一局”
+                    restartBtn.style.display = 'none';
+                    backBtn.textContent = '返回';
+                    showStatusBar('对手已退出房间', 'error');
                 } else {
                     // 准备中/等待开始时对手退出（对齐原版：直接返回主界面）：
                     // 先完整恢复主界面状态（含“开始游戏”按钮），再提示并回到创建/加入弹窗
@@ -1914,6 +2636,7 @@
                 break;
             case 'error':
                 setMatchBtnState(false);   // 匹配相关错误时恢复按钮状态（普通错误时该调用无副作用）
+                setRoomButtonsBusy(false);
                 setOnlineStatus(msg.message || '操作失败', 'error');
                 showStatusBar(msg.message || '操作失败', 'error');
                 break;
@@ -1921,33 +2644,48 @@
     }
 
     function createRoom() {
-        wsConnect();
+        state.exitPending = false;
         var isPrivate = privateRoomCb && privateRoomCb.checked;
         var payload = { type: 'create', private: isPrivate };
-        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-            state.ws.send(JSON.stringify(payload));
-        } else if (state.ws) {
-            state.ws.onopen = function () {
-                state.ws.send(JSON.stringify(payload));
-                setOnlineStatus('已连接服务器', 'success');
-            };
+        setRoomButtonsBusy(true);
+        if (!sendWs(payload)) {
+            setRoomButtonsBusy(false);
+            setOnlineStatus('无法连接服务器', 'error');
         }
     }
 
     function joinRoom() {
+        state.exitPending = false;
         var code = roomCodeInput.value.trim().toUpperCase();
         if (!code) { setOnlineStatus('请输入房间号', 'error'); return; }
         var pass = roomPassInput.value.trim();
-        wsConnect();
-        var payload = { type: 'join', code: code, password: pass };
-        if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-            state.ws.send(JSON.stringify(payload));
-        } else if (state.ws) {
-            state.ws.onopen = function () {
-                state.ws.send(JSON.stringify(payload));
-                setOnlineStatus('已连接服务器', 'success');
-            };
+        setRoomButtonsBusy(true);
+        if (!sendWs({ type: 'join', code: code, password: pass })) {
+            setRoomButtonsBusy(false);
+            setOnlineStatus('无法连接服务器', 'error');
         }
+    }
+
+    // 关闭确认框并清理待处理状态；取消悔棋/计时请求时同时通知服务端拒绝
+    function hideConfirmOverlay() {
+        confirmOverlay.classList.add('hidden');
+        confirmOverlay.classList.remove('undo-confirm');
+    }
+
+    function cancelConfirm() {
+        var action = pendingConfirmAction;
+        hideConfirmOverlay();
+        if (action === 'undo') {
+            clearUndoPreview();
+            sendNow({ type: 'undoReject' });
+        } else if (action === 'time') {
+            showStatusBar('你已拒绝修改，回合时间仍为 ' + state.roundTime + ' 秒', 'error');
+            sendNow({ type: 'timeReject' });
+        }
+        pendingConfirmAction = '';
+        pendingUndoColor = '';
+        pendingTimeValue = 0;
+        pendingTimeColor = '';
     }
 
     function bindEvents() {
@@ -1979,28 +2717,23 @@
             else cleanBoard();
         });
         exitBtn.addEventListener('click', onExitClick);
-        confirmCancel.addEventListener('click', function () {
-            confirmOverlay.classList.add('hidden');
-            if (pendingConfirmAction === 'undo') {
-                // 拒绝悔棋：告知服务端，转告请求方
-                try { state.ws.send(JSON.stringify({ type: 'undoReject', color: pendingUndoColor })); } catch (e) {}
-            } else if (pendingConfirmAction === 'time') {
-                // 拒绝修改计时：本方提示 + 告知请求方
-                showStatusBar('你已拒绝修改，回合时间仍为 ' + state.roundTime + ' 秒', 'error');
-                try { state.ws.send(JSON.stringify({ type: 'timeReject', color: pendingTimeColor })); } catch (e) {}
-            }
-            pendingConfirmAction = '';
-        });
+        confirmCancel.addEventListener('click', cancelConfirm);
         confirmOk.addEventListener('click', function () {
-            confirmOverlay.classList.add('hidden');
-            if (pendingConfirmAction === 'exit') {
+            var action = pendingConfirmAction;
+            hideConfirmOverlay();
+            if (action === 'undo') clearUndoPreview();
+            pendingConfirmAction = '';
+            pendingUndoColor = '';
+            pendingTimeValue = 0;
+            pendingTimeColor = '';
+            if (action === 'exit') {
                 exitGame();
-            } else if (pendingConfirmAction === 'undo') {
-                // 同意悔棋：服务端撤销请求方上一步并广播
-                try { state.ws.send(JSON.stringify({ type: 'undoAgree', color: pendingUndoColor })); } catch (e) {}
-            } else if (pendingConfirmAction === 'time') {
-                try { state.ws.send(JSON.stringify({ type: 'timeAgree', time: pendingTimeValue })); } catch (e) {}
-            } else if (pendingConfirmAction === 'surrender') {
+            } else if (action === 'undo') {
+                // 同意悔棋：服务端根据自己记录的待处理请求撤销并广播
+                sendNow({ type: 'undoAgree' });
+            } else if (action === 'time') {
+                sendNow({ type: 'timeAgree' });
+            } else if (action === 'surrender') {
                 // 认输：人机直接判负；残局直接判挑战失败；联机通知服务端（广播后双方结算，房间保留）
                 if (state.mode === 'ai') {
                     gameOver(aiColor());
@@ -2008,19 +2741,23 @@
                     state.puzzleFailReason = '你已放弃本残局';
                     gameOver(aiColor());
                 } else if (state.mode === 'online') {
-                    try { state.ws.send(JSON.stringify({ type: 'surrender' })); } catch (e) {}
+                    sendNow({ type: 'surrender' });
                 }
             }
-            pendingConfirmAction = '';
         });
-        confirmOverlay.addEventListener('click', function (e) { if (e.target === confirmOverlay) confirmOverlay.classList.add('hidden'); });
+        confirmOverlay.addEventListener('click', function (e) {
+            // 悔棋确认放在棋盘上方且背景透明，点击棋盘只是继续查看局面，不应视为拒绝；
+            // 必须点击明确的「同意/拒绝」按钮，避免误操作。
+            if (e.target === confirmOverlay && pendingConfirmAction !== 'undo') cancelConfirm();
+        });
         ruleBtn.addEventListener('click', function () {
             showPopup('游戏规则',
                 '黑方和白方各有5个棋子，分别印有：这、谁、绷、得、住\n' +
                 '双方轮流落子，每次只能落一个棋子。\n' +
+                '5 种棋子任何时候都可以自由选择，也可以重复落子。\n' +
                 '在横、竖、斜任意方向上，集齐己方5个不同字的棋子连成一线即获胜！\n' +
                 '不要求按顺序连成，只要5个字各一个即可。\n' +
-                '每回合限时20秒，超时系统自动帮你落子。\n' +
+                '每回合默认限时20秒，可在联机房间内设置为5-60秒；超时系统自动帮你落子。\n' +
                 '棋盘下满仍无胜负则判平局。');
         });
         suggestBtn.addEventListener('click', function () {
@@ -2121,7 +2858,7 @@
         matchBtn = $('matchBtn');
         chatBtn = $('chatBtn'); chatOverlay = $('chatOverlay');
         chatLogEl = $('chatLog'); chatPhrasesEl = $('chatPhrases'); chatClose = $('chatClose');
-        chatBubble = $('chatBubble');
+        chatBubbles = $('chatBubbles');
 
         buildBoard();
         buildPieceTrays();
@@ -2143,10 +2880,8 @@
             new ResizeObserver(resizeBoard).observe(boardWrapper);
         }
 
-        // 背景音乐：一进入游戏就开始播放；之后播放/暂停只由底部“音乐”按钮控制，
-        // 切换模式、结束对局等操作都不影响音乐状态。浏览器自动播放策略下，
-        // 首次点击/触摸页面即开始播放（若被拦截则开局时 beginGame 会再尝试）
-        if (state.isBgmOn) bgmAudio.play().catch(function () {});
+        // 背景音乐：不在这里主动播放（避免首屏就下载 4.6MB 音频并触发自动播放拦截）；
+        // 首次点击/触摸页面时再开始播放，之后播放/暂停只由底部“音乐”按钮控制。
         var firstGesture = function () {
             document.removeEventListener('pointerdown', firstGesture);
             document.removeEventListener('touchstart', firstGesture);
@@ -2165,6 +2900,10 @@
                 if (bgmResumeAfterHidden) bgmAudio.pause();
                 effectAudios.forEach(function (s) { if (!s.paused) s.pause(); });
             } else {
+                // 回到前台：重置本地计时基准，避免把后台停留的几秒/几分钟一次性扣掉
+                if (state.isGamePlaying && (state.mode === 'local' || state.mode === 'ai')) {
+                    state.lastTimestamp = performance.now();
+                }
                 if (state.isBgmOn && bgmResumeAfterHidden && bgmAudio.paused) {
                     bgmAudio.play().catch(function () {});
                 }
