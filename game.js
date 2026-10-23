@@ -54,11 +54,13 @@
         lastServerTick: 0,       // 联机模式最近一次收到的服务端 tick
         isAiThinking: false,     // 人机模式：AI 思考期间忽略玩家点击
         undoLeft: { black: 3, white: 3 },   // 本局剩余悔棋次数：黑/白各自计数（本地双人分开、人机/联机各算各的）
-        undoBlocked: false,      // 联机：对方拒绝悔棋后，本次回合不能再申请（落子后解除）
+        undoBlocked: false,      // 联机：悔棋被拒/超时后，本回合不能再申请；任意换手即解除
         undoRequestPending: false, // 联机：我发出的悔棋请求正在等待对方处理（期间禁止手动落子，避免与服务端撤销顺序冲突）
         undoPreview: [],         // 联机：当前悔棋请求同意后会被撤掉的棋子坐标 [{row,col}]
         iTimeRequester: false,   // 联机：本次计时修改请求是否由我发起（区分“对方已同意/你已同意”文案）
+        onlineMovePending: false, // 联机：已发送落子，等待服务端权威回执；期间禁止再次落子
         aiPlayerColor: 'black',  // 人机模式：玩家执子颜色（每局结束双方交换，默认玩家黑先手）
+        aiColorBeforePuzzle: null, // 进入残局前保存的人机执子颜色，返回人机时恢复
         moveHistory: [],         // 本局落子记录 [{row,col,name}]，供悔棋撤销
         roundTime: ROUND_TIME,   // 回合时间（秒），5-60，可自定义；联机双方同意后同步
         aiTimer: null,           // 人机模式 AI 落子的延迟定时器（悔棋时需取消）
@@ -96,6 +98,7 @@
     var puzzleModeBtn, puzzleOverlay, puzzleList, puzzleClose;
     var matchBtn;
     var chatBtn, chatOverlay, chatLogEl, chatPhrasesEl, chatClose, chatBubbles;
+    var chatVoiceTimer = null;   // 快捷聊天语音的延迟句柄（离开房间/结算时取消）
 
     var intersectionEls = [];
     var pieceEls = { black: [], white: [] };
@@ -230,6 +233,7 @@
 
     function onIntersectionClick(e) {
         if (!state.isGamePlaying) return;
+        if (state.mode === 'online' && state.onlineMovePending) return;
         if (state.mode === 'online' && state.undoRequestPending) {
             // 请求方等待期间禁止手动落子：否则服务端可能先撤销、再收到这步棋，导致双方棋盘顺序不一致。
             showStatusBar('悔棋请求正在等待对方处理，请稍候…', 'info');
@@ -263,6 +267,7 @@
 
     function placeChess(row, col) {
         if (!state.isGamePlaying) return;
+        if (state.mode === 'online' && state.onlineMovePending) return;
         if (state.mode === 'online' && state.undoRequestPending) {
             showStatusBar('悔棋请求正在等待对方处理，请稍候…', 'info');
             return;
@@ -275,15 +280,14 @@
         var color = chessName.substring(0, 5);
         if (color !== currentTurnColor()) return;
 
-        // 联机：先发服务端，发送失败就不落子，避免本地与服务器棋盘分叉
+        // 联机：先发服务端，等服务器权威回执后再落子。
+        // 不再“先本地落子、再等服务端拒绝后回滚”：超时自动落子/网络乱序时，
+        // 乐观落子会让本地先弹出假胜利，之后 sync 被结算状态挡住，双方棋盘永久分叉。
         if (state.mode === 'online') {
             if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
                 showStatusBar('连接已断开，无法落子', 'error');
                 return;
             }
-            // 即使倒计时已经到 0，只要服务端还没有切换回合，就仍然允许玩家落子。
-            // 服务端会在 0 秒后留出短暂窗口，先到的合法落子会取消这次自动落子；
-            // 若自动落子先发生，服务端会拒绝迟到的落子并下发 sync，客户端据此恢复棋盘。
             try {
                 state.ws.send(JSON.stringify({
                     type: 'move', row: row, col: col, chessName: chessName
@@ -292,6 +296,8 @@
                 showStatusBar('落子发送失败，请检查网络', 'error');
                 return;
             }
+            state.onlineMovePending = true;
+            return;
         }
 
         clearUndoPreview();   // 新落子会作废待处理的悔棋请求，预览高亮立即失效
@@ -309,7 +315,7 @@
         state.selectedCell = null;
         state.curChessSum++;
         state.moveHistory.push({ row: row, col: col, name: chessName });   // 悔棋步史
-        state.undoBlocked = false;   // 落子后解除“对方拒绝悔棋”的本回合申请限制
+        state.undoBlocked = false;   // 换手后解除“悔棋被拒”的本回合申请限制
         updatePieceAvailability();
 
         if (state.isEffectOn) {
@@ -365,11 +371,6 @@
         state.curChessSum++;
         state.moveHistory.push({ row: row, col: col, name: chessName });   // 悔棋步史
         state.undoRequestPending = false;   // 服务端落子会作废待处理的悔棋请求
-        // 服务端可能替本方自动落子（本回合超时）：落子后服务端会解除本方的悔棋封锁，
-        // 客户端也必须同步解除，否则会出现“服务端允许悔棋、客户端仍提示被拒绝”的不一致。
-        if (state.mode === 'online' && chessName.substring(0, 5) === state.myColor) {
-            state.undoBlocked = false;
-        }
         updatePieceAvailability();
 
         // 悔棋确认框还开着时棋盘已经更新（例如回合计时到 0 触发服务端自动落子）：
@@ -403,6 +404,7 @@
     function applyServerStateSync(msg) {
         if (state.mode !== 'online' || !state.isGamePlaying) return;
         if (!msg || !msg.code || msg.code !== state.roomCode) return;
+        state.onlineMovePending = false;   // 服务端已给出本房间权威状态：解除落子锁
         if (!Array.isArray(msg.board) || msg.board.length !== BOARD_SIZE) return;
         var nameRe = /^(black|white)_(zhe|shui|beng|de|zhu)$/;
         var nextBoard = [];
@@ -510,35 +512,213 @@
         showStatusBar(msg.message || '棋盘已与服务器同步，请重新落子', 'error');
     }
 
-    // 播放中的音效列表（后台时暂停、前台恢复用）
+    // 正在播放中的 HTML5 音频（仅 Web Audio 不可用时作为兜底，后台时暂停）
     var effectAudios = [];
 
-    function playEffect(name) {
+    /* ---------- 音效：Web Audio ----------
+     * 移动端浏览器不允许在 WebSocket / 定时器回调里临时 new Audio() 播放；
+     * 而“预创建一堆 <audio> 再逐个静音播放解锁”的做法，在部分国产浏览器
+     * （例如一加 ColorOS 自带浏览器）会把解锁用的声音真的放出来，
+     * 表现就是首次点击音乐开关时所有音效同时响。
+     *
+     * 这里改为 Web Audio：页面启动时预加载并解码全部短音效，
+     * 首次用户手势里 resume() 一次 AudioContext 即可。之后不管是点击、
+     * 定时器还是 WebSocket 触发，都能低延迟播放，也能自然叠加。
+     * BGM 仍然使用 <audio> 流式播放，避免把 4.7MB 的 MP3 解码进内存。
+     */
+    var audioCtx = null;
+    var audioBuffers = {};
+    var audioBufferLoading = {};
+    var activeAudioSources = [];
+    var fallbackAudioPool = {};
+
+    var SOUND_DEFS = {
+        zhe: { src: '../Resources/music/zhe.mp3', volume: 0.7 },
+        shui: { src: '../Resources/music/shui.mp3', volume: 0.7 },
+        beng: { src: '../Resources/music/beng.mp3', volume: 0.7 },
+        de: { src: '../Resources/music/de.mp3', volume: 0.7 },
+        zhu: { src: '../Resources/music/zhu.mp3', volume: 0.7 },
+        victory: { src: '../Resources/music/victory.mp3', volume: 0.7 },
+        defeat: { src: '../Resources/music/defeat.mp3', volume: 0.7 },
+        chat: { src: '../Resources/music/chat.wav', volume: 0.6 }
+    };
+    for (var soundIdx = 1; soundIdx <= 8; soundIdx++) {
+        SOUND_DEFS['chat' + soundIdx] = {
+            src: '../Resources/music/chat' + soundIdx + '.mp3',
+            volume: 0.9
+        };
+    }
+
+    function initWebAudio() {
+        if (audioCtx && audioCtx.state !== 'closed') return true;
+        audioCtx = null;
+        var Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return false;
         try {
-            var audio = new Audio(effectSound(name));
-            audio.volume = 0.7;
-            audio.play().catch(function () {});
-            effectAudios.push(audio);
-            audio.addEventListener('ended', function () {
-                var i = effectAudios.indexOf(audio);
-                if (i >= 0) effectAudios.splice(i, 1);
+            audioCtx = new Ctx();
+            // iOS 17+：按媒体通道播放，手机静音拨片打开时也能出声
+            if (navigator.audioSession) {
+                try { navigator.audioSession.type = 'playback'; } catch (e) {}
+            }
+            return true;
+        } catch (e) {
+            audioCtx = null;
+            return false;
+        }
+    }
+
+    function loadSoundBuffer(key) {
+        if (!SOUND_DEFS[key] || audioBuffers[key] || audioBufferLoading[key]) return;
+        if (!initWebAudio()) return;
+        audioBufferLoading[key] = true;
+        try {
+            fetch(SOUND_DEFS[key].src).then(function (resp) {
+                if (!resp.ok) throw new Error('HTTP ' + resp.status);
+                return resp.arrayBuffer();
+            }).then(function (data) {
+                return new Promise(function (resolve, reject) {
+                    var p = audioCtx.decodeAudioData(data, resolve, reject);
+                    if (p && typeof p.then === 'function') p.then(resolve, reject);
+                });
+            }).then(function (buffer) {
+                audioBuffers[key] = buffer;
+                audioBufferLoading[key] = false;
+            }).catch(function () {
+                // 解码失败时保留 HTML5 Audio 兜底
+                audioBufferLoading[key] = false;
             });
+        } catch (e) {
+            audioBufferLoading[key] = false;
+        }
+    }
+
+    function preloadSounds() {
+        Object.keys(SOUND_DEFS).forEach(loadSoundBuffer);
+    }
+
+    function resumeWebAudio() {
+        if (!initWebAudio()) return;
+        if (audioCtx.state !== 'running') {
+            try {
+                var p = audioCtx.resume();
+                if (p && typeof p.catch === 'function') p.catch(function () {});
+            } catch (e) {
+                // iOS Safari 在页面被系统中断后可能同步抛错；下次手势会重新尝试。
+            }
+        }
+    }
+
+    // 播放 Web Audio 音效；返回 false 表示当前没有可用的已解码缓冲
+    function playBufferSound(key) {
+        if (!SOUND_DEFS[key] || !initWebAudio()) return false;
+        var buffer = audioBuffers[key];
+        if (!buffer) {
+            loadSoundBuffer(key);
+            return false;
+        }
+        var startSource = function () {
+            try {
+                var source = audioCtx.createBufferSource();
+                var gain = audioCtx.createGain();
+                source.buffer = buffer;
+                gain.gain.value = SOUND_DEFS[key].volume;
+                source.connect(gain);
+                gain.connect(audioCtx.destination);
+                source.onended = function () {
+                    var i = activeAudioSources.indexOf(source);
+                    if (i >= 0) activeAudioSources.splice(i, 1);
+                    try {
+                        source.disconnect();
+                        gain.disconnect();
+                    } catch (e) {}
+                };
+                activeAudioSources.push(source);
+                source.start(0);
+                return true;
+            } catch (e) {
+                return false;
+            }
+        };
+        // iOS Safari 从后台/系统中断恢复时，AudioContext 会短暂处于 suspended。
+        // 此时先 resume，等它真正恢复后再 start，避免“源已启动但完全没声”。
+        if (audioCtx.state !== 'running') {
+            try {
+                var p = audioCtx.resume();
+                if (p && typeof p.then === 'function') {
+                    p.then(function () {
+                        if (!startSource()) {
+                            try { playFallbackSound(key); } catch (e) {}
+                        }
+                    }, function () {
+                        try { playFallbackSound(key); } catch (e) {}
+                    });
+                    return true;
+                }
+            } catch (e) {}
+        }
+        return startSource();
+    }
+
+    // 老浏览器不支持 Web Audio 时的兜底：才用 HTML5 Audio
+    function playFallbackSound(key) {
+        var def = SOUND_DEFS[key];
+        if (!def) return;
+        try {
+            var audio = fallbackAudioPool[key];
+            if (!audio) {
+                audio = new Audio(def.src);
+                audio.preload = 'auto';
+                audio.volume = def.volume;
+                audio.addEventListener('ended', function () {
+                    var i = effectAudios.indexOf(audio);
+                    if (i >= 0) effectAudios.splice(i, 1);
+                });
+                fallbackAudioPool[key] = audio;
+            }
+            audio.pause();
+            audio.currentTime = 0;
+            audio.volume = def.volume;
+            var p = audio.play();
+            if (p && typeof p.catch === 'function') p.catch(function () {});
+            if (effectAudios.indexOf(audio) === -1) effectAudios.push(audio);
         } catch (e) {}
+    }
+
+    function playSound(key) {
+        // 音频只是附加效果：任何浏览器差异都不能向上抛异常，更不能阻断聊天等界面更新。
+        var played = false;
+        try { played = playBufferSound(key); } catch (e) {}
+        if (!played) {
+            try { playFallbackSound(key); } catch (e) {}
+        }
+    }
+
+    // 必须在用户手势（touchend/click/keydown）的同步调用栈里执行；
+    // 这里只恢复 AudioContext，不会播放任何声音，避免首点“群响”。
+    function unlockAudio(e) {
+        initWebAudio();
+        preloadSounds();
+        resumeWebAudio();
+        // 点在“音乐”按钮上时交给它自己的 click 逻辑处理，
+        // 否则首次点“关”会先响一下再被暂停。
+        var fromBgmBtn = e && e.target && e.target.id === 'bgmBtn';
+        if (!fromBgmBtn && state.isBgmOn && bgmAudio && bgmAudio.paused) {
+            try {
+                var bgmPlay = bgmAudio.play();
+                if (bgmPlay && typeof bgmPlay.catch === 'function') bgmPlay.catch(function () {});
+            } catch (e2) {}
+        }
+    }
+
+    function playEffect(name) {
+        if (!state.isEffectOn) return;
+        playSound(name);
     }
 
     // 快捷聊天提示音：发送成功（服务端回执）与收到对方消息时播放，统一受“音效”开关控制
     function playChatSound() {
         if (!state.isEffectOn) return;
-        try {
-            var audio = new Audio('../Resources/music/chat.wav');
-            audio.volume = 0.6;
-            audio.play().catch(function () {});
-            effectAudios.push(audio);
-            audio.addEventListener('ended', function () {
-                var i = effectAudios.indexOf(audio);
-                if (i >= 0) effectAudios.splice(i, 1);
-            });
-        } catch (e) {}
+        playSound('chat');
     }
 
     // 快捷聊天语音：逐字朗读短语（预生成的中文语音，按短语序号对应 chat1~chat8.mp3）
@@ -547,16 +727,7 @@
         if (!state.isEffectOn) return;
         var idx = CHAT_PHRASES.indexOf(text);
         if (idx === -1) return;   // 非固定短语不发声
-        try {
-            var audio = new Audio('../Resources/music/chat' + (idx + 1) + '.mp3');
-            audio.volume = 0.9;
-            audio.play().catch(function () {});
-            effectAudios.push(audio);
-            audio.addEventListener('ended', function () {
-                var i = effectAudios.indexOf(audio);
-                if (i >= 0) effectAudios.splice(i, 1);
-            });
-        } catch (e) {}
+        playSound('chat' + (idx + 1));
     }
 
     // 判赢：以刚落子的棋子颜色为准（联机时双方回合状态可能短暂不同步，不能用 isBlackRound 判断）
@@ -790,6 +961,7 @@
         roomOverlay.classList.add('hidden');
         if (puzzleOverlay) puzzleOverlay.classList.add('hidden');
         clearChatBubbles();
+        clearChatVoiceTimer();
         clearUndoPreview();
         pendingConfirmAction = '';
         pendingUndoColor = '';
@@ -806,6 +978,7 @@
         state.undoLeft = { black: 3, white: 3 };   // 每局重置悔棋次数（黑/白各自计数）
         state.undoBlocked = false;    // 每局重置悔棋申请限制
         state.undoRequestPending = false;
+        state.onlineMovePending = false;   // 新对局不能残留上一局的落子确认锁
         state.moveHistory = [];       // 每局清空步史
         state.timeoutPending = false;
         state.lastServerTick = 0;
@@ -856,6 +1029,8 @@
         state.timeoutPending = false;
         state.lastChessSum = state.curChessSum;
         state.isBlackRound = !state.isBlackRound;
+        // 换手即结束“被拒绝的那个回合”，双方（包括本端）的悔棋申请封锁都失效。
+        state.undoBlocked = false;
         state.roundSurplusTime = state.roundTime;
         state.lastTimestamp = performance.now();
         if (state.mode === 'online') state.lastServerTick = state.roundTime;   // 服务端落子后会重置计时
@@ -1439,11 +1614,13 @@
         });
         // 结算时关闭可能压在上面的弹窗，避免两个浮层互相遮挡/按钮点不到
         hideConfirmOverlay();
+        hideStatusBar();
         popupOverlay.classList.add('hidden');
         recordsOverlay.classList.add('hidden');
         chatOverlay.classList.add('hidden');
         timeOverlay.classList.add('hidden');
         clearChatBubbles();
+        clearChatVoiceTimer();
         clearUndoPreview();
         pendingConfirmAction = '';
         pendingUndoColor = '';
@@ -1502,13 +1679,11 @@
         // 本地结算下方按钮为“返回”，联机为“退出房间”，残局为“选择残局”（对局结束后不在游戏中）
         backBtn.textContent = (state.mode === 'online') ? '退出房间' : (state.mode === 'puzzle' ? '选择残局' : '返回');
 
-        // 联机结算：通知服务端停止计时（房间保留，可再来一局）。
-        // 颜色交换由服务端在下一局 ready 时统一完成，客户端不再自行交换，
-        // 避免“偶数局认输/结算胜方判断相反”的问题。
-        if (state.mode === 'online' && winner !== 'opponentLeft' && winner !== 'disconnect') {
-            if (state.ws && state.ws.readyState === WebSocket.OPEN) {
-                try { state.ws.send(JSON.stringify({ type: 'gameOver' })); } catch (e) {}
-            }
+        // 联机结算：服务端在落子后已经统一判定并广播 gameEnd，
+        // 客户端不再发送 gameOver，避免客户端单方面宣布结束/误判。
+        // 颜色交换由服务端在下一局 ready 时统一完成。
+        if (state.mode === 'online') {
+            state.onlineMovePending = false;
         }
         // 人机结算：每局结束玩家与 AI 交换执子颜色（再来一局即换角色）；认输/胜负/平局都交换
         if (state.mode === 'ai') {
@@ -1579,6 +1754,7 @@
         stopEggRain();   // 玩家点击按钮离开结算画面时立即停掉彩蛋雨
         stopConfetti();
         clearChatBubbles();
+        clearChatVoiceTimer();
         // 防御：从未开局时棋盘数据数组为空，先初始化成 15x15，否则下方循环会抛错，
         // 导致“开始游戏”按钮等状态无法恢复（曾导致准备/结算后按钮消失、卡在准备状态）
         if (!state.boardChesses || state.boardChesses.length !== BOARD_SIZE) initBoardData();
@@ -1607,6 +1783,7 @@
         state.undoLeft = { black: 3, white: 3 };   // 回到主界面时恢复悔棋次数（黑/白各自）
         state.undoBlocked = false;    // 同时解除悔棋申请限制
         state.undoRequestPending = false;
+        state.onlineMovePending = false;
         state.moveHistory = [];
         state.curChessSum = 0;
         state.lastChessSum = 0;
@@ -1651,13 +1828,13 @@
         if (state.mode === 'local') {
             var u = state.undoLeft;
             undoBtn.textContent = '悔棋(黑' + u.black + '/白' + u.white + ')';
-            undoBtn.disabled = (u.black <= 0 && u.white <= 0);
+            undoBtn.disabled = !state.isGamePlaying || (u.black <= 0 && u.white <= 0);
             return;
         }
         var c = (state.mode === 'ai') ? state.aiPlayerColor : (state.myColor || 'black');
         var n = Math.max(0, state.undoLeft[c] || 0);
         undoBtn.textContent = '悔棋(' + n + ')';
-        undoBtn.disabled = n <= 0;
+        undoBtn.disabled = !state.isGamePlaying || n <= 0;
     }
 
     // 从棋盘移除一枚棋子并回退棋盘状态（悔棋撤销用）
@@ -1685,6 +1862,8 @@
         if (state.timeoutTimer) { clearTimeout(state.timeoutTimer); state.timeoutTimer = null; }
         state.timeoutPending = false;
         state.isBlackRound = (color === 'black');
+        // 悔棋成功会切换回合，上一回合的悔棋申请封锁立即失效。
+        state.undoBlocked = false;
         state.roundSurplusTime = state.roundTime;
         state.lastChessSum = state.curChessSum;   // 撤销后超时判断基准同步
         state.lastTimestamp = performance.now();
@@ -1741,19 +1920,20 @@
         if (!confirmOverlay.classList.contains('hidden')) return;   // 先处理已有确认框，避免叠加
         if (state.mode === 'online') {
             if (!state.onlineConnected) return;
+            if (state.onlineMovePending) return;
             if (state.undoRequestPending) {
                 showStatusBar('悔棋请求正在等待对方处理，请稍候…', 'info');
                 return;
             }
             if ((state.undoLeft[state.myColor] || 0) <= 0) { showPopup('提示', '悔棋次数已用完'); return; }
-            if (state.undoBlocked) { showPopup('提示', '对方已拒绝本次悔棋，请先落子后再申请'); return; }
+            if (state.undoBlocked) { showPopup('提示', '本回合的悔棋请求已被拒绝或超时，换手后才能再次申请'); return; }
             if (!sendNow({ type: 'undoRequest' })) {
                 showStatusBar('连接已断开，无法发送悔棋请求', 'error');
                 return;
             }
             // 服务端会在接受/拒绝后回执；先本地锁住落子，避免“悔棋请求还在路上，自己又落了一子”
             state.undoRequestPending = true;
-            showStatusBar('已发送悔棋请求，等待对方同意…', 'info');
+            showStatusBar('等待对方同意悔棋（10秒未响应视为拒绝，换手前无法再次申请）', 'info');
             return;
         }
         undoLocal();
@@ -1864,6 +2044,7 @@
         var p = PUZZLES[idx];
         if (!p) return;
         // 从任意入口进入残局时先把模式切为“残局挑战”（按钮高亮、AI 难度条隐藏）
+        if (state.mode !== 'puzzle') state.aiColorBeforePuzzle = state.aiPlayerColor;
         state.mode = 'puzzle';
         localModeBtn.classList.remove('active');
         aiModeBtn.classList.remove('active');
@@ -1916,6 +2097,12 @@
     /* ---------- 中途退出/结束游戏 ---------- */
     // 本地/联机对局中都先弹确认框，防止误触结束正在进行的对局
     function onExitClick() {
+        // 随机匹配中：此时还没进房，onlineConnected/roomCode 都为空；
+        // 必须先取消匹配，否则下面会误判为“不在房间”直接 return，匹配仍在继续。
+        if (state.mode === 'online' && state.matching) {
+            cancelMatch(false);
+            return;
+        }
         if (state.isGamePlaying) {
             if (state.mode === 'online' && state.onlineConnected) showExitConfirm();
             else if (state.mode === 'puzzle') showPuzzleExitConfirm();
@@ -1963,8 +2150,14 @@
     function exitGame() {
         // 正在匹配对手时退出：先取消匹配，避免服务器匹配到“已离开”的玩家
         if (state.matching) cancelMatch(true);
+        // 联机对局中主动退出视为认输：对手会收到 opponentLeft 并记胜，
+        // 本端也必须记一场负，否则两边战绩不一致。
+        if (state.isGamePlaying && state.mode === 'online' && state.myColor) {
+            recordResult(state.myColor === 'black' ? 'white' : 'black');
+        }
         if (state.isGamePlaying) {
             state.isGamePlaying = false;
+            state.onlineMovePending = false;
             if (state.timerId) { cancelAnimationFrame(state.timerId); state.timerId = null; }
             if (state.aiTimer) { clearTimeout(state.aiTimer); state.aiTimer = null; }
             state.isAiThinking = false;
@@ -2020,6 +2213,7 @@
     }
 
     function switchMode(mode) {
+        var prevMode = state.mode;
         // 对局中禁止切换模式：防止误触联机/本地按钮导致正在进行的对局进度被清空
         if (state.isGamePlaying) {
             showPopup('提示', mode === 'online'
@@ -2043,6 +2237,15 @@
             setRoomButtonsBusy(false);
         } else {
             state.exitPending = false;   // 重新进入联机：允许接收新的房间响应
+        }
+        // 残局固定让玩家执黑，会临时改写 aiPlayerColor；进入残局前保存人机颜色，
+        // 离开残局（无论去人机/本地/联机）时恢复，避免颜色被残局污染。
+        if (prevMode === 'puzzle' && mode !== 'puzzle' &&
+            (state.aiColorBeforePuzzle === 'black' || state.aiColorBeforePuzzle === 'white')) {
+            state.aiPlayerColor = state.aiColorBeforePuzzle;
+            state.aiColorBeforePuzzle = null;
+        } else if (mode === 'puzzle' && prevMode !== 'puzzle') {
+            state.aiColorBeforePuzzle = state.aiPlayerColor;
         }
         state.mode = mode;
         localModeBtn.classList.toggle('active', mode === 'local');
@@ -2101,6 +2304,7 @@
         if (!show) {
             chatOverlay.classList.add('hidden');   // 不在联机场景时收起聊天面板
             clearChatBubbles();                    // 同时清掉残留的浮动聊天消息
+            clearChatVoiceTimer();                 // 离开房间后不再补播未开始的聊天语音
         }
     }
 
@@ -2134,6 +2338,9 @@
             showStatusBar('连接已断开，无法发送聊天', 'error');
             return false;
         }
+        // iOS Safari：在发送按钮的同步点击栈里解锁/恢复音频，
+        // 否则随后由 WebSocket 回执触发的提示音和语音可能被系统拦截。
+        unlockAudio();
         try {
             state.ws.send(JSON.stringify({ type: 'chat', text: text }));
         } catch (e) {
@@ -2147,16 +2354,37 @@
 
     // 收到聊天消息：echo=我自己刚发出的（服务端回执），否则为对方发言
     function onChatMessage(msg) {
+        if (!msg || typeof msg.text !== 'string') return;
         var who = msg.echo ? 'me' : 'opp';
         state.chatLog.push({ who: who, text: msg.text });
         if (state.chatLog.length > 50) state.chatLog.shift();   // 只保留最近 50 条
-        playChatSound();               // 发送与接收都播放提示音（受音效开关控制）
-        setTimeout(function () { playChatVoice(msg.text); }, 200);   // 随后朗读短语语音（同样受音效开关控制）
-        if (!chatOverlay.classList.contains('hidden')) {
-            renderChatLog();               // 面板开着：直接刷新列表
-        } else {
-            // 面板关着：无论己方还是对方都显示浮动气泡，明确标出发言方
-            showChatBubble((who === 'me' ? '我：' : '对方：') + msg.text, who);
+
+        // 先更新界面，再播放声音。不同浏览器对 Web Audio 的限制不同，
+        // 即使音频初始化/播放失败，也绝不能连累聊天消息的显示。
+        try {
+            if (!chatOverlay.classList.contains('hidden')) {
+                renderChatLog();               // 面板开着：直接刷新列表
+            } else {
+                // 面板关着：无论己方还是对方都显示浮动气泡，明确标出发言方
+                showChatBubble((who === 'me' ? '我：' : '对方：') + msg.text, who);
+            }
+        } catch (e) {
+            // 极少数浏览器/DOM 异常时的兜底，保证消息至少能在状态条里看到。
+            try { showStatusBar((who === 'me' ? '我：' : '对方：') + msg.text, 'info'); } catch (e2) {}
+        }
+
+        try { playChatSound(); } catch (e) {}   // 发送与接收都播放提示音（受音效开关控制）
+        clearChatVoiceTimer();                  // 连续消息只朗读最后一条，避免语音叠在一起
+        chatVoiceTimer = setTimeout(function () {
+            chatVoiceTimer = null;
+            try { playChatVoice(msg.text); } catch (e) {}   // 随后朗读短语语音（同样受音效开关控制）
+        }, 200);
+    }
+
+    function clearChatVoiceTimer() {
+        if (chatVoiceTimer) {
+            clearTimeout(chatVoiceTimer);
+            chatVoiceTimer = null;
         }
     }
 
@@ -2310,6 +2538,7 @@
             state.ws = null;
             state.wsQueue = [];
             state.exitPending = false;
+            state.onlineMovePending = false;
             state.onlineConnected = false;
             state.roomCode = '';
             state.roomFull = false;
@@ -2352,8 +2581,8 @@
         // 已切到本地/人机/残局后，旧联机连接上残留的对局消息不能影响当前棋盘。
         // 建房/加入/开始等消息由各自分支负责回 leave，这里只拦游戏过程消息。
         if (state.mode !== 'online' && [
-            'move', 'sync', 'tick', 'undoRequest', 'undoRequested', 'undoRequestRejected', 'undoExpired', 'undo', 'undoReject',
-            'timeRequest', 'timeSet', 'timeReject', 'surrender',
+            'move', 'sync', 'tick', 'undoRequest', 'undoRequested', 'undoRequestRejected', 'undoExpired', 'undoTimeout', 'undo', 'undoReject',
+            'timeRequest', 'timeSet', 'timeReject', 'timeRequestTimeout', 'surrender', 'moveRejected', 'gameEnd', 'chatRejected',
             'opponentLeft', 'chat', 'matching', 'matchCancelled', 'error'
         ].indexOf(msg.type) !== -1) {
             return;
@@ -2464,6 +2693,9 @@
             case 'chat':
                 onChatMessage(msg);
                 break;
+            case 'chatRejected':
+                showStatusBar(msg.message || '发言太快，请稍后再试', 'error');
+                break;
             case 'gameStart':
                 if (state.mode !== 'online' || state.exitPending) {
                     sendNow({ type: 'leave' });
@@ -2482,9 +2714,27 @@
                 // 服务端权威计时（每秒推送）
                 onServerTick(msg.time);
                 break;
-            case 'move':
+            case 'move': {
+                // 服务端权威回执：双方都只通过这条消息落子，发送方不再本地抢先落子。
+                // 正常落子不再显示任何“等待确认”提示，避免状态条时隐时现导致布局抖动。
+                state.onlineMovePending = false;
                 if (!state.isGamePlaying) break;
                 applyOpponentMove(msg.row, msg.col, msg.chessName);
+                break;
+            }
+            case 'moveRejected':
+                var wasMoveRejected = state.onlineMovePending;
+                state.onlineMovePending = false;
+                if (!state.isGamePlaying || !wasMoveRejected) break;
+                showStatusBar(msg.message || '落子失败，请重试', 'error');
+                break;
+            case 'gameEnd':
+                // 服务端判胜/判平后广播；客户端据此统一结算，不再由客户端发送 gameOver。
+                if (state.mode !== 'online' || !state.isGamePlaying) break;
+                if (msg.code && state.roomCode && msg.code !== state.roomCode) break;
+                if (msg.winner !== 'black' && msg.winner !== 'white' && msg.winner !== 'draw') break;
+                state.onlineMovePending = false;
+                gameOver(msg.winner);
                 break;
             case 'sync':
                 applyServerStateSync(msg);
@@ -2501,7 +2751,7 @@
                 pendingConfirmAction = 'undo';
                 pendingUndoColor = msg.fromColor || '';
                 confirmTitle.textContent = '对方请求悔棋';
-                confirmContent.textContent = '如果同意悔棋，棋盘上高亮状态的棋子会被撤掉。';
+                confirmContent.textContent = '同意后撤掉高亮棋子。\n10秒未响应视为拒绝，拒绝后请求方换手前不能再次申请。';
                 confirmOk.textContent = '同意';
                 confirmCancel.textContent = '拒绝';
                 setUndoPreview(msg.removed || []);
@@ -2513,7 +2763,7 @@
                 if (!state.isGamePlaying) break;
                 state.undoRequestPending = true;
                 setUndoPreview(msg.removed || []);
-                showStatusBar('悔棋请求已发出，等待对方同意；棋盘高亮棋子将被撤掉', 'info');
+                showStatusBar('等待对方同意悔棋（10秒未响应视为拒绝，换手前无法再次申请）', 'info');
                 break;
             case 'undoRequestRejected':
                 state.undoRequestPending = false;
@@ -2531,6 +2781,26 @@
                     pendingUndoColor = '';
                 }
                 if (hadUndoPending) showStatusBar('悔棋请求已失效：棋盘已更新', 'info');
+                break;
+            }
+            case 'undoTimeout': {
+                // 10 秒未响应：服务端按“拒绝”处理，请求方本回合不能再申请。
+                // 用 fromColor 区分请求方/应答方，避免应答方也被本地锁住。
+                var wasUndoRequester = msg.fromColor ?
+                    (msg.fromColor === state.myColor) : state.undoRequestPending;
+                state.undoRequestPending = false;
+                clearUndoPreview();
+                if (pendingConfirmAction === 'undo') {
+                    hideConfirmOverlay();
+                    pendingConfirmAction = '';
+                    pendingUndoColor = '';
+                }
+                if (wasUndoRequester) {
+                    state.undoBlocked = true;
+                    showStatusBar('悔棋请求超时，已按拒绝处理；换手前无法再次申请', 'error');
+                } else {
+                    showStatusBar('未在10秒内响应，悔棋请求已按拒绝处理', 'info');
+                }
                 break;
             }
             case 'undo':
@@ -2558,15 +2828,15 @@
                     state.undoLeft[msg.color] = Math.max(0, 3 - (msg.undoCount || 0));
                     updateUndoBtn();
                 }
-                state.undoBlocked = (msg.color === state.myColor) ? false : state.undoBlocked;   // 只解除请求方自己的封锁
+                // setTurnAfterUndo 已切换回合并清空封锁；这里不再只解除请求方。
                 showStatusBar('对方同意悔棋，已撤销' + (removedList.length > 1 ? '双方各一步' : '一步'), 'info');
                 break;
             case 'undoReject':
-                // 对方拒绝悔棋：本次回合不能再申请（落子后解除），防止反复骚扰
+                // 对方拒绝悔棋：本回合不能再申请，换手后自动解除，防止反复骚扰
                 state.undoRequestPending = false;
                 clearUndoPreview();
                 state.undoBlocked = true;
-                showStatusBar('对方拒绝了悔棋请求，本回合无法再次申请', 'error');
+                showStatusBar('对方拒绝了悔棋请求，换手前无法再次申请', 'error');
                 break;
             case 'timeRequest':
                 // 对手请求修改回合时间：弹确认框
@@ -2602,6 +2872,17 @@
                 break;
             case 'timeReject':
                 showStatusBar('对方拒绝修改，回合时间仍为 ' + state.roundTime + ' 秒', 'error');
+                break;
+            case 'timeRequestTimeout':
+                // 对方长时间不处理：服务端自动取消。请求方解除等待，应答方收起确认框。
+                if (pendingConfirmAction === 'time') {
+                    hideConfirmOverlay();
+                    pendingConfirmAction = '';
+                    pendingTimeValue = 0;
+                    pendingTimeColor = '';
+                }
+                state.iTimeRequester = false;
+                showStatusBar('计时修改请求超时，已自动取消', 'info');
                 break;
             case 'surrender':
                 // 任一方认输：本局判负/判胜，房间保留（可再来一局），回合角色不交换
@@ -2839,6 +3120,8 @@
         popupOverlay = $('popupOverlay'); popupTitle = $('popupTitle');
         popupContent = $('popupContent'); popupClose = $('popupClose');
         bgmAudio = $('bgmAudio');
+        // 提前加载 BGM（不播放），点“音乐”开关时不再等 4.7MB 下载
+        if (bgmAudio) bgmAudio.load();
         localModeBtn = $('localModeBtn'); aiModeBtn = $('aiModeBtn');
         onlineModeBtn = $('onlineModeBtn');
         aiLevelBar = $('aiLevelBar');
@@ -2880,15 +3163,13 @@
             new ResizeObserver(resizeBoard).observe(boardWrapper);
         }
 
-        // 背景音乐：不在这里主动播放（避免首屏就下载 4.6MB 音频并触发自动播放拦截）；
-        // 首次点击/触摸页面时再开始播放，之后播放/暂停只由底部“音乐”按钮控制。
-        var firstGesture = function () {
-            document.removeEventListener('pointerdown', firstGesture);
-            document.removeEventListener('touchstart', firstGesture);
-            if (state.isBgmOn && bgmAudio.paused) bgmAudio.play().catch(function () {});
-        };
-        document.addEventListener('pointerdown', firstGesture);
-        document.addEventListener('touchstart', firstGesture);
+        // 音效：页面加载时就开始下载并解码（只解码，不播放），
+        // 首次点击/触摸时只恢复 AudioContext 和启动 BGM，不会触发任何音效。
+        preloadSounds();
+        // 不用 touchstart：部分 Android 浏览器不把 touchstart 视为可播放手势。
+        document.addEventListener('touchend', unlockAudio);
+        document.addEventListener('click', unlockAudio);
+        document.addEventListener('keydown', unlockAudio);
 
         // 页面切到后台：暂停背景音乐和正在播放的音效；回到前台：
         // 仅当音乐开关仍为“开”（且进后台前正在播放）才恢复，绝不擅自改变开关状态；
@@ -2898,11 +3179,24 @@
             if (document.hidden) {
                 bgmResumeAfterHidden = state.isBgmOn && !bgmAudio.paused;
                 if (bgmResumeAfterHidden) bgmAudio.pause();
+                // 停掉正在播放的 Web Audio 音效，避免回到前台后把旧声音续播出来
+                activeAudioSources.slice().forEach(function (source) {
+                    try { source.stop(); } catch (e) {}
+                });
+                activeAudioSources = [];
+                if (audioCtx && audioCtx.state === 'running') {
+                    var suspendPromise = audioCtx.suspend();
+                    if (suspendPromise && suspendPromise.catch) suspendPromise.catch(function () {});
+                }
                 effectAudios.forEach(function (s) { if (!s.paused) s.pause(); });
             } else {
                 // 回到前台：重置本地计时基准，避免把后台停留的几秒/几分钟一次性扣掉
                 if (state.isGamePlaying && (state.mode === 'local' || state.mode === 'ai')) {
                     state.lastTimestamp = performance.now();
+                }
+                if (audioCtx && audioCtx.state !== 'running') {
+                    var resumePromise = audioCtx.resume();
+                    if (resumePromise && resumePromise.catch) resumePromise.catch(function () {});
                 }
                 if (state.isBgmOn && bgmResumeAfterHidden && bgmAudio.paused) {
                     bgmAudio.play().catch(function () {});

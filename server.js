@@ -6,6 +6,11 @@ const path = require('path');
 const PORT = process.env.PORT || 8081;
 const ROUND_TIME = 20;   // 默认单回合计时（秒），可被房间 roundTime 覆盖（5-60）
 const MAX_UNDO = 3;      // 每方每局悔棋次数上限
+// 悔棋等待超时：等待期间计时会暂停，必须由服务端兜底结束请求，避免应答方挂机导致整局永久卡住。
+// 10 秒未响应视为拒绝，与手动拒绝完全一致：请求方本回合内不能再发起悔棋。
+const UNDO_REQUEST_TIMEOUT = Math.max(3000, parseInt(process.env.UNDO_REQUEST_TIMEOUT, 10) || 10000);
+// 计时修改等待超时：对方不处理时自动取消，避免房主/加入者一直卡在确认状态。
+const TIME_REQUEST_TIMEOUT = Math.max(3000, parseInt(process.env.TIME_REQUEST_TIMEOUT, 10) || 20000);
 const BOARD_SIZE = 15;   // 棋盘 15x15
 const PIECES = ['zhe', 'shui', 'beng', 'de', 'zhu'];   // 每方 5 种字
 const ROOT = __dirname;  // 静态文件根目录：与 server.js 同目录（index.html / game.js / style.css / Resources 等）
@@ -241,7 +246,7 @@ const rooms = Object.create(null);
   selection: null|{color,row,col},   // 当前玩家已选中的落子点，供超时自动落子优先使用
   moves: [],                        // 本局落子记录 [{color,name,row,col}]
   undoCount: {black:int, white:int}, // 每方本局已用悔棋次数
-  undoBlock: {black:bool, white:bool}, // 悔棋被拒绝后：该方本回合不能再申请（落子后解除）
+  undoBlock: {black:bool, white:bool}, // 悔棋被拒/超时后：该方本回合不能再申请；任意换手即清空
   pendingUndo: null|{fromColor,requester,responder},
   pendingTime: null|{fromColor,time,requester,responder}
 }
@@ -340,6 +345,57 @@ function sendStateSync(ws, room, message) {
     });
 }
 
+// 服务端权威判胜：任意方向连续 5 枚同色且字不重复。
+// 与客户端 isVictory 的规则保持一致；返回 { winner, cells } 或 null。
+function checkBoardResult(board) {
+    const dirs = [[0, 1], [1, 0], [1, 1], [1, -1]];
+    for (let r = 0; r < BOARD_SIZE; r++) {
+        for (let c = 0; c < BOARD_SIZE; c++) {
+            if (!board[r][c]) continue;
+            for (const [dr, dc] of dirs) {
+                const cells = [];
+                const seen = new Set();
+                let color = null;
+                for (let i = 0; i < 5; i++) {
+                    const rr = r + dr * i;
+                    const cc = c + dc * i;
+                    if (rr < 0 || rr >= BOARD_SIZE || cc < 0 || cc >= BOARD_SIZE) break;
+                    const name = board[rr][cc];
+                    if (!name) break;
+                    const col = name.slice(0, 5);
+                    const piece = name.slice(6);
+                    if (!color) color = col;
+                    if (col !== color || PIECES.indexOf(piece) === -1 || seen.has(piece)) break;
+                    seen.add(piece);
+                    cells.push({ row: rr, col: cc });
+                }
+                if (cells.length === 5) return { winner: color, cells };
+            }
+        }
+    }
+    if (board.every(row => row.every(Boolean))) return { winner: 'draw', cells: [] };
+    return null;
+}
+
+// 服务端统一结束对局：停表、保留房间等待再来一局，并广播权威结果。
+function finishGame(room, winner, reason) {
+    if (!room || room.status !== 'playing') return;
+    stopTimer(room);
+    clearUndoRequestTimer(room);
+    clearPendingTimeTimer(room);
+    room.status = 'preparing';
+    room.pendingUndo = null;
+    room.pendingTime = null;
+    room.hostReady = false;
+    room.guestReady = false;
+    room.selection = null;
+    const code = room.host ? room.host.roomCode : null;
+    const payload = { type: 'gameEnd', code, winner, reason: reason || '' };
+    send(room.host, payload);
+    send(room.guest, payload);
+    console.log(`Room ${code || '?'}: game over, winner=${winner}`);
+}
+
 /* ---------- 服务端权威计时：每秒向双方推送 tick ---------- */
 function broadcastTick(room) {
     send(room.host, { type: 'tick', time: room.timeLeft });
@@ -351,11 +407,37 @@ function stopTimer(room) {
     if (room.autoMoveTimer) { clearTimeout(room.autoMoveTimer); room.autoMoveTimer = null; }
 }
 
-function startTimer(room) {
+function clearUndoRequestTimer(room) {
+    if (room && room.undoRequestTimer) {
+        clearTimeout(room.undoRequestTimer);
+        room.undoRequestTimer = null;
+    }
+}
+
+function clearPendingTimeTimer(room) {
+    if (room && room.pendingTimeTimer) {
+        clearTimeout(room.pendingTimeTimer);
+        room.pendingTimeTimer = null;
+    }
+}
+
+// keepTime=true：从当前 timeLeft 继续计时（悔棋被拒绝后恢复回合），
+// 否则按 roundTime 重置（正常换手/开局）。
+function startTimer(room, keepTime) {
     stopTimer(room);
-    room.selection = null;                     // 新回合/重开计时时清掉上一回合的选择点
-    room.timeLeft = room.roundTime || ROUND_TIME;
+    if (!keepTime) {
+        room.selection = null;                 // 新回合/重开计时时清掉上一回合的选择点
+        room.timeLeft = room.roundTime || ROUND_TIME;
+    }
     broadcastTick(room);                       // 立即推一次，双端显示即时同步
+    if (room.timeLeft <= 0) {
+        // 暂停时刚好停在 0：恢复后仍留 1 秒手动落子窗口
+        room.autoMoveTimer = setTimeout(() => {
+            room.autoMoveTimer = null;
+            if (room.status === 'playing' && room.timeLeft === 0) autoMove(room);
+        }, 1000);
+        return;
+    }
     room.timer = setInterval(() => {
         if (room.status !== 'playing') {
             stopTimer(room);
@@ -385,6 +467,7 @@ function resetTimer(room) {
 
 function autoMove(room) {
     if (!room || room.status !== 'playing') return;
+    if (room.pendingUndo) return;   // 悔棋等待期间计时已暂停，绝不能被超时落子抢先
     const color = room.turn;
     if (color !== 'black' && color !== 'white') return;
     // 5 种字都可以使用；自动落子优先选择本局还没用过的字，让棋形更有变化。
@@ -421,6 +504,8 @@ function deleteRoom(code) {
     const room = rooms[code];
     if (!room) return;
     stopTimer(room);
+    clearUndoRequestTimer(room);
+    clearPendingTimeTimer(room);
     if (room.host) room.host.roomCode = null;
     if (room.guest) room.guest.roomCode = null;
     delete rooms[code];
@@ -461,7 +546,9 @@ function newRoom(host, guest, password, status) {
         undoCount: { black: 0, white: 0 },
         undoBlock: { black: false, white: false },
         pendingUndo: null,
-        pendingTime: null
+        undoRequestTimer: null,
+        pendingTime: null,
+        pendingTimeTimer: null
     };
 }
 
@@ -492,24 +579,29 @@ function applyMove(room, color, row, col, name, senderWs) {
     if (room.board[row][col]) return false;
     room.board[row][col] = name;
     room.moves.push({ color, name, row, col });
-    room.undoBlock[color] = false;   // 落子后解除该方“悔棋被拒”的本回合封锁
     room.selection = null;           // 落子后旧选择点立即失效
     room.turn = otherColor(color);
+    // 悔棋封锁只在“被拒绝的那个回合”有效；换手后双方都解除。
+    // 不能只解除落子方：被拒绝的一方可能在对方悔棋成功、回合切走后又恢复申请资格。
+    room.undoBlock = { black: false, white: false };
     if (room.pendingUndo) {
         // 新落子后旧的悔棋请求自动作废；明确通知双方，特别是发起方（它收不到自己的落子回显）
         const pending = room.pendingUndo;
         room.pendingUndo = null;
+        clearUndoRequestTimer(room);
         send(pending.requester, { type: 'undoExpired' });
         send(pending.responder, { type: 'undoExpired' });
     }
 
     const moveMsg = { type: 'move', row, col, chessName: name };
-    if (senderWs) {
-        send(opponentOf(room, senderWs), moveMsg);
-    } else {
-        // 服务端自动落子：双方都没有本地落子，需要同时下发
-        send(room.host, moveMsg);
-        send(room.guest, moveMsg);
+    // 双方都下发：客户端联机落子以服务端回执为准，发送方也不再本地抢先落子。
+    // 这样超时自动落子/网络乱序时，双方棋盘始终来自同一条服务端消息。
+    send(room.host, moveMsg);
+    send(room.guest, moveMsg);
+    const result = checkBoardResult(room.board);
+    if (result) {
+        finishGame(room, result.winner, 'board');
+        return true;
     }
     resetTimer(room);
     return true;
@@ -645,6 +737,8 @@ function handleMessage(ws, msg) {
             room.undoBlock = { black: false, white: false };
             room.pendingUndo = null;
             room.pendingTime = null;
+            clearUndoRequestTimer(room);
+            clearPendingTimeTimer(room);
 
             send(room.host, { type: 'gameStart', code: ws.roomCode, role: room.hostColor, roundTime: room.roundTime });
             send(room.guest, { type: 'gameStart', code: ws.roomCode, role: room.guestColor, roundTime: room.roundTime });
@@ -676,9 +770,15 @@ function handleMessage(ws, msg) {
 
         case 'move': {
             const room = rooms[ws.roomCode];
-            if (!room || room.status !== 'playing') return;
+            if (!room || room.status !== 'playing') {
+                send(ws, { type: 'moveRejected', message: '当前不在对局中' });
+                return;
+            }
             const color = colorOf(room, ws);
-            if (!color) return;   // 非房间成员不返回棋盘内容
+            if (!color) {
+                send(ws, { type: 'moveRejected', message: '当前无法落子' });
+                return;
+            }
             if (color !== room.turn) {
                 sendStateSync(ws, room, '当前不是你的回合，棋盘已同步');
                 return;
@@ -687,11 +787,12 @@ function handleMessage(ws, msg) {
             const col = msg.col;
             if (!Number.isInteger(row) || !Number.isInteger(col) ||
                 row < 0 || row >= BOARD_SIZE || col < 0 || col >= BOARD_SIZE) {
+                send(ws, { type: 'moveRejected', message: '落子位置无效' });
                 return;
             }
             const name = msg.chessName;
             if (!isValidChessName(name) || name.slice(0, 5) !== color) {
-                send(ws, { type: 'error', message: '落子无效' });
+                send(ws, { type: 'moveRejected', message: '落子无效' });
                 return;
             }
             if (room.board[row][col]) {
@@ -725,9 +826,9 @@ function handleMessage(ws, msg) {
                 rejectUndo('悔棋次数已用完');
                 return;
             }
-            // 悔棋被对方拒绝后，本次回合不能再申请（防止反复骚扰）
+            // 悔棋被拒绝或超时后，本回合不能再申请（防止反复骚扰）
             if (room.undoBlock[color]) {
-                rejectUndo('对方已拒绝悔棋，请先落子后再申请');
+                rejectUndo('本回合悔棋请求已被拒绝，换手后才能再次申请');
                 return;
             }
             // 请求方还没有落过子则无法悔棋
@@ -736,6 +837,23 @@ function handleMessage(ws, msg) {
                 return;
             }
             room.pendingUndo = { fromColor: color, requester: ws, responder: other };
+            // 悔棋等待期间暂停服务端计时：否则确认框还开着就被超时自动落子作废，
+            // 对应答方不公平。
+            stopTimer(room);
+            // 但暂停不能无限期：应答方不操作时必须自动结束请求并恢复计时。
+            clearUndoRequestTimer(room);
+            room.undoRequestTimer = setTimeout(() => {
+                room.undoRequestTimer = null;
+                if (!room.pendingUndo) return;
+                const pending = room.pendingUndo;
+                room.pendingUndo = null;
+                // 超时与手动拒绝完全一致：请求方本回合内不能再申请悔棋。
+                room.undoBlock[pending.fromColor] = true;
+                const timeoutMsg = { type: 'undoTimeout', fromColor: pending.fromColor };
+                send(pending.requester, timeoutMsg);
+                send(pending.responder, timeoutMsg);
+                if (room.status === 'playing') startTimer(room, true);
+            }, UNDO_REQUEST_TIMEOUT);
             // 预览同意后会被撤掉的棋子，双方棋盘同步高亮，确认时能直观看清影响范围。
             const preview = undoRemovalData(undoRemovalPreview(room, color));
             // 给请求方一个明确回执，客户端据此进入“等待对方处理”状态
@@ -749,15 +867,18 @@ function handleMessage(ws, msg) {
             if (!room || room.status !== 'playing') return;
             const pending = room.pendingUndo;
             if (!pending || pending.responder !== ws) return;
+            clearUndoRequestTimer(room);
             const requesterColor = pending.fromColor;
             if ((room.undoCount[requesterColor] || 0) >= MAX_UNDO) {
                 send(pending.requester, { type: 'undoRequestRejected', message: '悔棋次数已用完' });
                 room.pendingUndo = null;
+                startTimer(room, true);
                 return;
             }
             if (!room.moves.length) {
                 send(pending.requester, { type: 'undoRequestRejected', message: '对方已无棋可悔' });
                 room.pendingUndo = null;
+                startTimer(room, true);
                 return;
             }
             // 撤销规则：
@@ -772,8 +893,9 @@ function handleMessage(ws, msg) {
                     if (room.moves[i].color === requesterColor) { found = i; break; }
                 }
                 if (found === -1) {
-                    send(pending.requester, { type: 'error', message: '对方已无棋可悔' });
+                    send(pending.requester, { type: 'undoRequestRejected', message: '对方已无棋可悔' });
                     room.pendingUndo = null;
+                    startTimer(room, true);
                     return;
                 }
                 removed.push(room.moves[found]);
@@ -786,7 +908,8 @@ function handleMessage(ws, msg) {
                 if (move) room.board[move.row][move.col] = null;
             });
             room.undoCount[requesterColor] = (room.undoCount[requesterColor] || 0) + 1;
-            room.undoBlock[requesterColor] = false;
+            // 悔棋成功会切换回合，上一回合的悔棋封锁全部失效。
+            room.undoBlock = { black: false, white: false };
             room.turn = requesterColor;
             room.pendingUndo = null;
 
@@ -808,10 +931,13 @@ function handleMessage(ws, msg) {
             if (!room) return;
             const pending = room.pendingUndo;
             if (!pending || pending.responder !== ws) return;
-            // 拒绝后：请求方本次回合不能再申请悔棋（落子后解除）
+            clearUndoRequestTimer(room);
+            // 拒绝后：请求方本回合不能再申请悔棋；任意换手后自动解除。
             room.undoBlock[pending.fromColor] = true;
             send(pending.requester, { type: 'undoReject' });
             room.pendingUndo = null;
+            // 恢复暂停的回合计时，从请求时的剩余秒数继续
+            startTimer(room, true);
             break;
         }
 
@@ -842,6 +968,15 @@ function handleMessage(ws, msg) {
                 return;
             }
             room.pendingTime = { fromColor: color, time: t, requester: ws, responder: other };
+            clearPendingTimeTimer(room);
+            room.pendingTimeTimer = setTimeout(() => {
+                room.pendingTimeTimer = null;
+                if (!room.pendingTime) return;
+                const pending = room.pendingTime;
+                room.pendingTime = null;
+                send(pending.requester, { type: 'timeRequestTimeout' });
+                send(pending.responder, { type: 'timeRequestTimeout' });
+            }, TIME_REQUEST_TIMEOUT);
             send(other, { type: 'timeRequest', time: t, fromColor: color });
             break;
         }
@@ -851,6 +986,7 @@ function handleMessage(ws, msg) {
             if (!room) return;
             const pending = room.pendingTime;
             if (!pending || pending.responder !== ws) return;
+            clearPendingTimeTimer(room);
             if (room.status === 'playing') {
                 room.pendingTime = null;
                 return;
@@ -868,6 +1004,7 @@ function handleMessage(ws, msg) {
             if (!room) return;
             const pending = room.pendingTime;
             if (!pending || pending.responder !== ws) return;
+            clearPendingTimeTimer(room);
             send(pending.requester, { type: 'timeReject' });
             room.pendingTime = null;
             break;
@@ -881,6 +1018,8 @@ function handleMessage(ws, msg) {
             if (!color) return;
             const winner = otherColor(color);
             stopTimer(room);
+            clearUndoRequestTimer(room);
+            clearPendingTimeTimer(room);
             room.status = 'preparing';
             room.pendingUndo = null;
             room.pendingTime = null;
@@ -894,16 +1033,16 @@ function handleMessage(ws, msg) {
 
         case 'gameOver': {
             const room = rooms[ws.roomCode];
-            if (!room) return;
-            if (room.status === 'playing') {
-                stopTimer(room);
-                room.status = 'preparing';   // 对局结束房间保留，可再来一局
-                room.pendingUndo = null;
-                room.pendingTime = null;
-                room.hostReady = false;
-                room.guestReady = false;
-                console.log(`Room ${ws.roomCode}: game over, ready for rematch`);
+            if (!room || room.status !== 'playing') return;
+            const color = colorOf(room, ws);
+            if (!color) return;
+            // 兼容旧客户端：不再信任客户端口头宣布结束，而是按服务端棋盘重新判定。
+            const result = checkBoardResult(room.board);
+            if (!result) {
+                send(ws, { type: 'error', message: '对局尚未结束' });
+                return;
             }
+            finishGame(room, result.winner, 'client');
             break;
         }
 
@@ -919,8 +1058,13 @@ function handleMessage(ws, msg) {
             }
             const text = typeof msg.text === 'string' ? msg.text : '';
             if (CHAT_PHRASES.indexOf(text) === -1) return;   // 非固定短语：直接忽略
-            // 快捷聊天面板点击一次即关闭，正常操作无法连点；这里不再限制发言间隔，
-            // 让每条固定短语都能立即显示并独立消失。
+            // 服务端限频：与 README 的 1.5 秒/条一致，防止自定义客户端刷屏和连续语音骚扰。
+            const now = Date.now();
+            if (now - (ws.lastChatAt || 0) < 1500) {
+                send(ws, { type: 'chatRejected', message: '发言太快，请稍后再试' });
+                return;
+            }
+            ws.lastChatAt = now;
             send(ws, { type: 'chat', text, echo: true });
             send(other, { type: 'chat', text });
             break;
@@ -993,6 +1137,7 @@ function handleMessage(ws, msg) {
 wss.on('connection', (ws) => {
     ws.roomCode = null;
     ws.joinAttempts = [];
+    ws.lastChatAt = 0;
     ws.isAlive = true;
 
     ws.on('pong', () => { ws.isAlive = true; });
