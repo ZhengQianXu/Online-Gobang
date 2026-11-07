@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 深色模式：与 app.css 的 @media (prefers-color-scheme: dark) 配色一致 -->
+    <color name="brand_bg">#16130F</color>
+    <color name="brand_bg_dark">#221D17</color>
+    <color name="icon_bg">#2B2118</color>
+    <color name="icon_grid">#D8B98C</color>
+</resources>

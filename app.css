@@ -1,0 +1,1038 @@
+/* =====================================================================
+   App 皮肤层（在 style.css 之后加载，只覆盖视觉，不动结构与交互）
+   ---------------------------------------------------------------------
+   设计取向：把「网页铺满木色背景 + 棕色方块按钮」换成移动应用的视觉语言：
+   - 浅色底 + 白色卡片 + 墨绿主色，去掉衬线字体
+   - 顶部信息卡（回合 / 计时）做成状态条
+   - 模式切换做成 iOS 风格分段控件
+   - 棋盘套白色卡纸边框 + 柔和投影
+   - 主操作（开始/结束/悔棋）与次级工具（规则/关于…）分出层级
+   - 所有弹窗改成从底部升起的 bottom sheet，带拖拽把手
+   - 支持系统深色模式
+   所有选择器都与原 style.css 对应，未覆盖到的元素会回落到原样式，不会裸奔。
+   ===================================================================== */
+
+:root {
+    --app-bg: #F2EEE6;
+    --app-bg-tint: #E7E0D2;
+    --surface: #FFFFFF;
+    --surface-soft: #F7F4EE;
+    --surface-sink: #EFEAE0;
+    --line: #E3DBCC;
+    --ink: #221F1A;
+    --ink-2: #6C6458;
+    --ink-3: #9B9183;
+    --accent: #2F6B52;
+    --accent-press: #275A45;
+    --accent-soft: #E4EFE9;
+    --danger: #B23E37;
+    --danger-soft: #F8E7E5;
+    --gold: #B0842A;
+    --scrim: rgba(24, 18, 11, 0.46);
+    --shadow-1: 0 1px 3px rgba(46, 34, 20, 0.07), 0 6px 18px rgba(46, 34, 20, 0.06);
+    --shadow-2: 0 -14px 40px rgba(28, 18, 8, 0.26);
+    --shadow-board: 0 12px 28px rgba(46, 34, 20, 0.22), 0 2px 6px rgba(46, 34, 20, 0.12);
+    --r-lg: 18px;
+    --r-md: 13px;
+    --r-pill: 999px;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root {
+        --app-bg: #16130F;
+        --app-bg-tint: #221D17;
+        --surface: #211C16;
+        --surface-soft: #2A241D;
+        --surface-sink: #1B1712;
+        --line: #362E25;
+        --ink: #F3EDE3;
+        --ink-2: #BDAF9C;
+        --ink-3: #8A7C6B;
+        --accent: #63A98A;
+        --accent-press: #4E9375;
+        --accent-soft: #24382E;
+        --danger: #D4706A;
+        --danger-soft: #3A2320;
+        --gold: #D6AC55;
+        --scrim: rgba(0, 0, 0, 0.62);
+        --shadow-1: 0 1px 3px rgba(0, 0, 0, 0.4), 0 6px 18px rgba(0, 0, 0, 0.28);
+        --shadow-board: 0 14px 32px rgba(0, 0, 0, 0.58), 0 2px 6px rgba(0, 0, 0, 0.35);
+    }
+}
+
+/* ---------- 基础排版 ---------- */
+html {
+    /* 禁止 WebView / 移动浏览器的字号自动放大，否则所有行都比设计高一大截 */
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+}
+
+body {
+    background: var(--app-bg);
+    background-image: radial-gradient(140% 90% at 50% 0%, var(--app-bg-tint) 0%, var(--app-bg) 62%);
+    font-family: "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Source Han Sans SC",
+                 "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+}
+
+.game-container {
+    padding: calc(7px + env(safe-area-inset-top)) 8px calc(9px + env(safe-area-inset-bottom));
+    gap: 8px;
+    max-width: 560px;
+}
+
+/* 宽屏 / 桌面：收成一块手机大小的应用窗口，而不是把内容拉满整块屏幕 */
+@media (min-aspect-ratio: 1368 / 1050) {
+    .game-container {
+        width: min(100vw, 480px);
+        height: min(100vh, 900px);
+        border-radius: 24px;
+        box-shadow: 0 24px 60px rgba(46, 34, 20, 0.17);
+        background: var(--app-bg);
+        padding: 14px 16px 16px;
+    }
+}
+
+/* ---------- 顶部状态卡：回合 / 计时 ---------- */
+.game-header {
+    padding: 7px 13px;
+    min-height: 52px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    box-shadow: var(--shadow-1);
+    gap: 9px;
+}
+
+.round-indicator {
+    gap: 8px;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--ink-2);
+}
+
+.arrow {
+    font-size: 13px;
+    color: var(--ink-3);
+    transition: color 0.18s ease, transform 0.18s ease;
+}
+
+.arrow.active {
+    color: var(--accent);
+    transform: scale(1.15);
+}
+
+.round-label {
+    display: inline-block;
+    padding: 3px 11px;
+    border-radius: var(--r-pill);
+    background: var(--surface-sink);
+    color: var(--ink);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    line-height: 1.4;
+}
+
+.round-label.round-black,
+.round-label.round-white {
+    background: var(--surface-sink);
+    color: var(--ink);
+}
+
+/* 计时器：数字大、等宽，读起来像应用的状态读数 */
+.timer {
+    min-width: 58px;
+    padding: 3px 11px;
+    border-radius: 11px;
+    background: var(--surface-sink);
+    font-size: 22px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.3;
+    color: var(--ink);
+    text-align: center;
+}
+
+.timer.warn,
+.timer.white-turn.warn {
+    background: var(--danger-soft);
+    color: var(--danger);
+    animation: timerPulse 1s ease-in-out infinite alternate;
+}
+
+.timer.white-turn {
+    background: var(--surface-sink);
+    color: var(--ink);
+}
+
+@keyframes timerPulse {
+    from { opacity: 0.72; }
+    to { opacity: 1; }
+}
+
+.turn-role {
+    padding: 3px 10px;
+    border-radius: var(--r-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+/* ---------- 模式切换：分段控件 ---------- */
+.mode-bar {
+    display: flex;
+    gap: 3px;
+    padding: 3px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-pill);
+    box-shadow: var(--shadow-1);
+    overflow: hidden;
+}
+
+.mode-btn {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 8px 2px;
+    border: none;
+    border-radius: var(--r-pill);
+    background: transparent;
+    color: var(--ink-2);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.mode-btn.active {
+    background: var(--accent);
+    color: #FFFFFF;
+    box-shadow: 0 4px 12px rgba(47, 107, 82, 0.28);
+}
+
+@media (prefers-color-scheme: dark) {
+    .mode-btn.active { color: #0E1712; }
+}
+
+/* ---------- AI 难度条 ---------- */
+#aiLevelBar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    box-shadow: var(--shadow-1);
+}
+
+.ai-level-label {
+    padding-left: 4px;
+    padding-right: 2px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-3);
+    letter-spacing: 0.3px;
+    white-space: nowrap;
+}
+
+#aiLevelBar .mode-btn {
+    flex: 1 1 0;
+    padding: 7px 4px;
+    border-radius: var(--r-pill);
+    background: var(--surface-soft);
+    color: var(--ink-2);
+    font-size: 13px;
+    box-shadow: none;
+}
+
+#aiLevelBar .mode-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent);
+    box-shadow: inset 0 0 0 1px rgba(47, 107, 82, 0.28);
+}
+
+/* ---------- 联机状态条 ---------- */
+.online-status-bar {
+    padding: 8px 14px;
+    border-radius: var(--r-md);
+    font-size: 12.5px;
+    line-height: 1.5;
+    background: var(--surface-soft);
+    color: var(--ink-2);
+    border: 1px solid var(--line);
+}
+
+.online-status-bar.success { background: var(--accent-soft); color: var(--accent); border-color: transparent; }
+.online-status-bar.error { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+
+/* ---------- 棋子托盘：两张小卡 ---------- */
+.pieces-tray {
+    display: flex;
+    gap: 6px;
+    padding: 0;
+}
+
+.tray-group {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 9px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    box-shadow: var(--shadow-1);
+}
+
+.tray-label {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    color: var(--ink-3);
+    white-space: nowrap;
+}
+
+.pieces {
+    display: flex;
+    gap: 2px;
+    flex-wrap: nowrap;
+    overflow: visible;
+    padding: 2px 5px;
+    border-radius: 9px;
+    background: #F2E7CF;
+}
+
+.piece-item {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    border-radius: 50%;
+    cursor: pointer;
+    opacity: 0.9;
+    transition: transform 0.16s ease, opacity 0.16s ease, box-shadow 0.16s ease;
+}
+
+.piece-item img {
+    width: 100%;
+    height: 100%;
+    display: block;
+    filter: drop-shadow(0 1px 2px rgba(60, 40, 20, 0.28));
+}
+
+/* 选中的棋子要一眼看出来：放大 + 墨绿双环 + 右下角对勾 */
+.piece-item.selected {
+    opacity: 1;
+    transform: scale(1.14);
+    z-index: 2;
+    box-shadow: 0 0 0 2px #FFFFFF, 0 0 0 4.5px var(--accent), 0 6px 14px rgba(47, 107, 82, 0.42);
+}
+
+.piece-item.selected::after {
+    content: '✓';
+    position: absolute;
+    right: -6px;
+    bottom: -6px;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #FFFFFF;
+    font-size: 9px;
+    font-weight: 700;
+    line-height: 15px;
+    text-align: center;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+.piece-item.disabled {
+    opacity: 0.3;
+}
+
+/* ---------- 棋盘 ---------- */
+.board-wrapper {
+    padding: 10px 0 6px;
+    min-height: 0;
+}
+
+.board {
+    border-radius: 16px;
+    box-shadow: var(--shadow-board);
+    background-color: #E9DCC2;
+}
+
+.intersection.selected::after {
+    inset: 26%;
+    background: rgba(255, 255, 255, 0.9);
+    box-shadow: 0 0 0 2px rgba(47, 107, 82, 0.45), 0 0 10px 3px rgba(47, 107, 82, 0.35);
+    animation: pointPulse 0.7s ease-in-out infinite alternate;
+}
+
+.chess.winning {
+    box-shadow: 0 0 8px 4px var(--gold);
+}
+
+/* ---------- 操作区：主操作 + 次级工具 ---------- */
+.controls {
+    gap: 6px;
+    padding: 0;
+}
+
+.ctrl-row {
+    gap: 6px;
+    /* 原样式是 flex-wrap: wrap，悔棋文案一长就被挤到第二行、白吃 30+ px 高度；
+       这里强制单行，靠按钮自身收缩（min-width:0）来适配窄屏 */
+    flex-wrap: nowrap;
+}
+
+.ctrl-row .ctrl-btn {
+    min-width: 0;
+}
+
+/* 三个主按钮挤一行是刻意的：行数越少，给棋盘留的高度越多。
+   统一 flex 让它们等宽铺满，避免「开始游戏」很宽、「悔棋」被内容撑成奇怪比例 */
+.main-row .ctrl-btn {
+    flex: 1 1 0;
+    padding: 12px 6px;
+    font-size: 14.5px;
+    border-radius: var(--r-md);
+    letter-spacing: 0;
+    white-space: nowrap;
+}
+
+.main-row .ctrl-btn:first-child {
+    flex: 1.15 1 0;
+}
+
+/* 悔棋不可用时也要保持「按钮」的样子，不能缩成一行灰字 */
+.main-row .ctrl-btn:disabled {
+    opacity: 1;
+    background: var(--surface-sink);
+    color: var(--ink-3);
+    /* 深色模式下 surface-sink 和背景几乎同色，用内描边补一条边界（不占布局） */
+    box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.sub-row {
+    gap: 6px;
+}
+
+.sub-row .ctrl-btn {
+    flex: 1 1 0;
+    max-width: 132px;
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: var(--r-pill);
+    background: var(--surface);
+    color: var(--ink-2);
+    border: 1px solid var(--line);
+    box-shadow: none;
+}
+
+.sub-row .ctrl-btn:hover {
+    background: var(--surface-soft);
+    color: var(--ink);
+}
+
+.ctrl-btn {
+    border: none;
+    border-radius: var(--r-md);
+    padding: 9px 18px;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 700;
+    background: var(--surface-soft);
+    color: var(--ink);
+    transition: background 0.15s ease, color 0.15s ease, transform 0.1s ease;
+}
+
+.ctrl-btn:hover {
+    background: var(--surface-sink);
+}
+
+.ctrl-btn:active {
+    transform: scale(0.97);
+}
+
+.ctrl-btn:disabled {
+    opacity: 0.45;
+    transform: none;
+}
+
+/* 主按钮：墨绿实心，占满剩余宽度 */
+.start-btn {
+    flex: 1 1 auto;
+    background: var(--accent);
+    color: #FFFFFF;
+    box-shadow: 0 6px 16px rgba(47, 107, 82, 0.24);
+}
+
+.start-btn:hover {
+    background: var(--accent-press);
+}
+
+@media (prefers-color-scheme: dark) {
+    .start-btn,
+    .match-btn { color: #0E1712; }
+}
+
+/* 结束：描边红，不做大面积色块 */
+.exit-btn {
+    background: var(--surface);
+    color: var(--danger);
+    border: 1px solid var(--line);
+}
+
+.exit-btn:hover {
+    background: var(--danger-soft);
+    border-color: transparent;
+}
+
+.surrender-btn {
+    background: var(--surface);
+    color: var(--gold);
+    border: 1px solid var(--line);
+}
+
+.surrender-btn:hover {
+    background: var(--surface-soft);
+    border-color: transparent;
+}
+
+/* 矮屏兜底：视口再矮一档时把上下组件继续压缩，优先保证棋盘吃满宽度 */
+@media (max-height: 700px) {
+    .game-container {
+        padding: calc(4px + env(safe-area-inset-top)) 6px calc(6px + env(safe-area-inset-bottom));
+        gap: 5px;
+    }
+
+    .game-header {
+        min-height: 40px;
+        padding: 3px 10px;
+        gap: 6px;
+    }
+
+    .round-label { padding: 2px 9px; font-size: 12px; }
+
+    .timer {
+        min-width: 46px;
+        padding: 2px 8px;
+        font-size: 18px;
+    }
+
+    .mode-btn { padding: 6px 2px; font-size: 12px; }
+
+    #aiLevelBar { padding: 2px 4px; gap: 4px; }
+    #aiLevelBar .mode-btn { padding: 4px 4px; font-size: 11.5px; }
+    .ai-level-label { font-size: 11px; }
+
+    .board-wrapper { padding: 4px 0 2px; }
+
+    .tray-group { padding: 3px 6px; gap: 4px; }
+    .pieces { padding: 1px 4px; }
+    .piece-item { width: 22px; height: 22px; }
+
+    .main-row .ctrl-btn { padding: 8px 6px; font-size: 13px; }
+    .sub-row .ctrl-btn { padding: 5px 8px; font-size: 11px; }
+}
+
+/* ---------- 弹窗：底部升起的面板 ---------- */
+.overlay {
+    background: var(--scrim);
+    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(3px);
+    align-items: flex-end;
+    justify-content: center;
+    padding: 0;
+}
+
+.popup {
+    width: 100%;
+    max-width: 560px;
+    max-height: 88vh;
+    max-height: 88dvh;
+    padding: 8px 20px calc(16px + env(safe-area-inset-bottom));
+    background: var(--surface);
+    border-radius: 24px 24px 0 0;
+    box-shadow: var(--shadow-2);
+    text-align: left;
+    overflow-y: auto;
+    animation: sheetUp 0.26s cubic-bezier(0.22, 0.8, 0.24, 1);
+}
+
+/* 拖拽把手（纯装饰，纯 CSS 实现） */
+.popup::before {
+    content: '';
+    display: block;
+    width: 40px;
+    height: 4px;
+    margin: 4px auto 14px;
+    border-radius: 2px;
+    background: var(--line);
+}
+
+@keyframes sheetUp {
+    from { transform: translateY(38px); opacity: 0.5; }
+    to { transform: translateY(0); opacity: 1; }
+}
+
+/* 宽屏：回到居中对话框 */
+@media (min-width: 600px), (min-height: 820px) and (min-width: 520px) {
+    .overlay {
+        align-items: center;
+        padding: 24px;
+    }
+    .popup {
+        width: min(92vw, 460px);
+        max-height: 86vh;
+        border-radius: 20px;
+        padding: 18px 22px 20px;
+        animation: dialogIn 0.22s ease-out;
+    }
+    .popup::before { display: none; }
+}
+
+@keyframes dialogIn {
+    from { transform: translateY(10px) scale(0.98); opacity: 0; }
+    to { transform: translateY(0) scale(1); opacity: 1; }
+}
+
+.popup-title {
+    margin-bottom: 8px;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+    color: var(--ink);
+    text-align: left;
+}
+
+/* 弹窗里的单个主按钮（如“关闭”）通栏处理，避免出现一枚小按钮贴在左下角 */
+.popup > .ctrl-btn {
+    display: block;
+    width: 100%;
+    padding: 13px 18px;
+    border: none;
+    border-radius: var(--r-md);
+    background: var(--accent);
+    color: #FFFFFF;
+    font-size: 15px;
+    box-shadow: 0 6px 16px rgba(47, 107, 82, 0.2);
+}
+
+.popup > .ctrl-btn:hover {
+    background: var(--accent-press);
+}
+
+@media (prefers-color-scheme: dark) {
+    .popup > .ctrl-btn { color: #0E1712; }
+}
+
+.popup-content {
+    margin-bottom: 16px;
+    font-size: 14px;
+    line-height: 1.75;
+    color: var(--ink-2);
+    text-align: left;
+    white-space: pre-line;
+    -webkit-user-select: text;
+    user-select: text;
+}
+
+.confirm-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: 4px;
+    justify-content: stretch;
+}
+
+.confirm-actions .ctrl-btn {
+    flex: 1 1 0;
+    padding: 12px 18px;
+    border-radius: var(--r-md);
+    font-size: 15px;
+    background: var(--surface-soft);
+    color: var(--ink);
+    border: 1px solid var(--line);
+}
+
+.confirm-actions .ctrl-btn:hover {
+    background: var(--surface-sink);
+}
+
+/* 每组按钮里「最后一个」通常是主操作（关闭/确定），做成实心主色 */
+.confirm-actions .ctrl-btn:last-child:not(.confirm-ok) {
+    background: var(--accent);
+    color: #FFFFFF;
+    border-color: transparent;
+    box-shadow: 0 6px 16px rgba(47, 107, 82, 0.2);
+}
+
+.confirm-actions .ctrl-btn:last-child:not(.confirm-ok):hover {
+    background: var(--accent-press);
+}
+
+@media (prefers-color-scheme: dark) {
+    .confirm-actions .ctrl-btn:last-child:not(.confirm-ok) { color: #0E1712; }
+}
+
+.confirm-ok {
+    background: var(--accent);
+    color: #FFFFFF;
+    border-color: transparent;
+    box-shadow: 0 6px 16px rgba(47, 107, 82, 0.2);
+}
+
+.confirm-ok:hover {
+    background: var(--accent-press);
+}
+
+@media (prefers-color-scheme: dark) {
+    .confirm-ok { color: #0E1712; }
+}
+
+/* 结算二次确认：危险操作保持红色 */
+#confirmOverlay .confirm-ok {
+    background: var(--danger);
+    box-shadow: 0 6px 16px rgba(178, 62, 55, 0.22);
+}
+
+#confirmOverlay .confirm-ok:hover {
+    background: #9C332D;
+}
+
+/* ---------- 输入框 ---------- */
+.room-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.room-actions input,
+.room-pass-input,
+.time-input-row input {
+    height: 44px;
+    padding: 0 12px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--surface-soft);
+    color: var(--ink);
+    font-family: inherit;
+    font-size: 14px;
+    outline: none;
+}
+
+.room-actions input:focus,
+.time-input-row input:focus {
+    border-color: var(--accent);
+    background: var(--surface);
+    box-shadow: 0 0 0 3px rgba(47, 107, 82, 0.12);
+}
+
+/* 「创建房间」只按内容撑开，不把整行吃掉（同一行还有「私密房 / 或」） */
+.room-actions .start-btn {
+    flex: 0 1 auto;
+    min-width: 120px;
+}
+
+/* 联机状态行：空的时候不占位，避免弹窗里出现一条空白色块 */
+.online-status {
+    margin: 4px 0 8px;
+    font-size: 12.5px;
+    line-height: 1.6;
+    color: var(--ink-2);
+    min-height: 0;
+}
+
+.online-status:empty {
+    display: none;
+}
+
+.room-private input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent);
+}
+
+.room-private {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    color: var(--ink-2);
+    white-space: nowrap;
+}
+
+.room-or {
+    font-size: 12px;
+    color: var(--ink-3);
+}
+
+.room-note,
+.room-match-note,
+.time-note,
+.chat-note,
+.puzzle-note,
+.records-note {
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--ink-3);
+    text-align: left;
+    margin-bottom: 10px;
+}
+
+.match-btn {
+    background: var(--surface);
+    color: var(--accent);
+    border: 1px solid var(--line);
+    font-weight: 700;
+}
+
+.match-btn:hover {
+    background: var(--accent-soft);
+}
+
+.match-btn.matching {
+    background: var(--accent);
+    color: #FFFFFF;
+}
+
+/* ---------- 战绩 ---------- */
+.records-summary {
+    background: var(--surface-soft);
+    border-radius: var(--r-md);
+    padding: 12px;
+    gap: 8px;
+}
+
+.records-summary .rec-label {
+    font-size: 11.5px;
+    color: var(--ink-3);
+    letter-spacing: 0.4px;
+}
+
+.records-summary .rec-value {
+    font-size: 17px;
+    font-weight: 700;
+    color: var(--ink);
+}
+
+.records-summary .rec-value.win { color: var(--accent); }
+.records-summary .rec-value.lose { color: var(--danger); }
+.records-summary .rec-value.rate { color: var(--gold); }
+
+.records-modes {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+/* ---------- 残局列表 ---------- */
+.puzzle-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 52vh;
+    overflow-y: auto;
+    margin-bottom: 12px;
+    padding-right: 2px;
+}
+
+.puzzle-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 14px;
+    background: var(--surface-soft);
+    border: 1px solid var(--line);
+    border-radius: var(--r-md);
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.15s ease, transform 0.1s ease;
+}
+
+.puzzle-item:hover {
+    background: var(--surface-sink);
+}
+
+.puzzle-item:active {
+    transform: scale(0.99);
+}
+
+.puzzle-item-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--ink);
+}
+
+.puzzle-desc {
+    margin-top: 3px;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--ink-3);
+}
+
+.puzzle-tier {
+    padding: 3px 9px;
+    border-radius: var(--r-pill);
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--surface);
+}
+
+.puzzle-tier.easy { color: var(--accent); }
+.puzzle-tier.normal { color: var(--gold); }
+.puzzle-tier.hard { color: var(--danger); }
+
+/* ---------- 聊天 ---------- */
+.chat-log {
+    background: var(--surface-soft);
+    border-radius: var(--r-md);
+    padding: 10px 12px;
+    margin-bottom: 10px;
+}
+
+.chat-phrases {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.chat-phrases .ctrl-btn {
+    padding: 8px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    border-radius: var(--r-pill);
+    background: var(--surface-soft);
+    color: var(--ink-2);
+    border: 1px solid var(--line);
+}
+
+.chat-bubble {
+    background: var(--surface);
+    color: var(--ink);
+    box-shadow: var(--shadow-1);
+}
+
+/* ---------- 结算画面 ---------- */
+#victoryOverlay {
+    background: rgba(16, 12, 7, 0.72);
+    /* 覆盖 .overlay 的下对齐：结算是一个居中结果卡，不是底部抽屉 */
+    align-items: center;
+    justify-content: center;
+    padding: calc(18px + env(safe-area-inset-top)) 16px calc(18px + env(safe-area-inset-bottom));
+}
+
+.victory-box {
+    max-width: min(92vw, 420px);
+}
+
+.victory-image {
+    border-radius: 18px;
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.45);
+}
+
+.victory-tip {
+    color: var(--gold);
+    font-size: clamp(26px, 5.4vh, 44px);
+    letter-spacing: 2px;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+}
+
+.victory-actions {
+    margin-top: 20px;
+    gap: 10px;
+}
+
+.victory-actions .ctrl-btn {
+    padding: 13px 26px;
+    border-radius: var(--r-md);
+    min-width: 112px;
+    background: rgba(255, 255, 255, 0.92);
+    color: #221F1A;
+    border: none;
+}
+
+.victory-actions .ctrl-btn.start-btn {
+    background: var(--accent);
+    color: #FFFFFF;
+}
+
+/* ---------- 联机悔棋确认：从顶部飘下的横幅，不挡棋盘 ---------- */
+#confirmOverlay.undo-confirm {
+    background: transparent;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    align-items: flex-start;
+    padding: calc(10px + env(safe-area-inset-top)) 12px 0;
+}
+
+#confirmOverlay.undo-confirm .popup {
+    width: min(94vw, 430px);
+    max-width: 430px;
+    padding: 14px 18px;
+    border-radius: 16px;
+    border: none;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
+}
+
+#confirmOverlay.undo-confirm .popup::before {
+    display: none;
+}
+
+#confirmOverlay.undo-confirm .confirm-actions .ctrl-btn {
+    padding: 9px 20px;
+    font-size: 14px;
+}
+
+/* ---------- 极高/极矮屏幕的兜底 ---------- */
+@media (max-height: 560px) {
+    .overlay { align-items: center; padding: 10px; }
+    .popup {
+        border-radius: 18px;
+        max-height: 92vh;
+        max-height: 92dvh;
+    }
+    .popup::before { display: none; }
+    .popup { padding-top: 16px; }
+}
+
+/* 手机横屏：压缩纵向留白，把高度让给棋盘 */
+@media (max-height: 500px) and (orientation: landscape) {
+    .game-container { padding: 6px 10px; gap: 6px; }
+    .game-header { min-height: 42px; padding: 4px 12px; }
+    .timer { font-size: 19px; min-width: 52px; padding: 2px 10px; }
+    .round-label { font-size: 12.5px; padding: 3px 10px; }
+    .mode-btn { padding: 6px 2px; font-size: 12px; }
+    .piece-item { width: 24px; height: 24px; }
+    .board-wrapper { padding: 6px 2px 2px; }
+    .main-row .ctrl-btn { padding: 9px 14px; font-size: 13.5px; }
+    .sub-row .ctrl-btn { padding: 5px 9px; font-size: 11px; }
+}
+
+/* 超窄屏（360 及以下）再收一档，保证四个模式按钮不换行 */
+@media (max-width: 360px) {
+    .game-container { padding-left: 10px; padding-right: 10px; }
+    .mode-btn { font-size: 12px; }
+    .main-row .ctrl-btn { padding: 12px 12px; font-size: 14.5px; }
+    .sub-row .ctrl-btn { padding: 6px 9px; font-size: 11.5px; }
+    .tray-label { display: none; }
+}

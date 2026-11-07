@@ -1,0 +1,11 @@
+# 构建产物（每次 build.ps1 会整体重写）
+/build/
+# 构建时从网页项目复制进来的资源，不是源码，别提交
+/app/src/main/assets/www/
+/app/src/main/assets/Resources/
+/app/src/main/assets/legal/
+# 签名材料：本地备份用，绝不进仓库
+/signing/*.jks
+/signing/keystore-info.json
+# 测试临时产物
+/test/*.log

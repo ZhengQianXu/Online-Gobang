@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>五子棋 - 这谁绷得住</title>
     <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="app.css">
 </head>
 <body>
     <div class="game-container">
@@ -31,7 +32,7 @@
         <div id="aiLevelBar" style="display:none">
             <span class="ai-level-label">AI 难度：</span>
             <button id="aiEasy" class="mode-btn">简单</button>
-            <button id="aiNormal" class="mode-btn active">普通</button>
+            <button id="aiNormal" class="mode-btn active">中等</button>
             <button id="aiHard" class="mode-btn">困难</button>
         </div>
 
@@ -62,6 +63,8 @@
                 <button id="ruleBtn" class="ctrl-btn">规则</button>
                 <button id="suggestBtn" class="ctrl-btn">关于</button>
                 <button id="recordBtn" class="ctrl-btn">战绩</button>
+            </div>
+            <div class="ctrl-row sub-row">
                 <button id="bgmBtn" class="ctrl-btn">音乐：开</button>
                 <button id="effectBtn" class="ctrl-btn">音效：开</button>
                 <button id="timeBtn" class="ctrl-btn">计时：20秒</button>
@@ -176,7 +179,7 @@
     <div id="puzzleOverlay" class="overlay hidden">
         <div class="popup popup-wide">
             <div class="popup-title">残局挑战</div>
-            <div class="puzzle-note">你执黑先行，不限步数；先连成五子即挑战成功，白方先连成五子或棋盘放满则挑战失败。普通、困难难度为 AI 真实对弈形成的残局局面。</div>
+            <div class="puzzle-note">你执黑先行，不限步数；先连成五子即挑战成功，白方先连成五子或棋盘放满则挑战失败。中等、困难难度为 AI 真实对弈形成的残局局面。</div>
             <div id="puzzleList" class="puzzle-list"></div>
             <div class="confirm-actions">
                 <button id="puzzleClose" class="ctrl-btn">关闭</button>

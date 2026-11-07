@@ -1,6 +1,14 @@
 (function () {
     var BOARD_SIZE = 15;
     var ROUND_TIME = 20;   // 单回合计时秒数，与服务端权威计时一致（对齐原版 mygame_server.py）
+
+    /* 应用版本号（与 android/app/src/main/AndroidManifest.xml 的 versionName 保持一致，
+       构建脚本 build.ps1 会校验两者相同，改版本时两处一起改） */
+    var APP_VERSION = '1.2.1';
+    var APP_AUTHOR = 'ZhengQianXu';
+    var APP_EMAIL = '2059984809@qq.com';
+    var APP_GITHUB = 'https://github.com/ZhengQianXu';
+    var APP_COPYRIGHT = '© 2026 ZhengQianXu 保留所有权利';
     // 新棋盘图片（888x888，15路）实测：网格线区从 30.5px 到 857px，共 14 个间距，
     // 落子点（交叉点）按此精确定位，确保每个放置点都落在棋盘的交叉点上
     var BOARD_MARGIN_PCT = 30.5 / 888 * 100;            // ≈ 3.4347%
@@ -1045,22 +1053,22 @@
         selectTurnDefault();
     }
 
-    /* ---------- 人机对战 AI（全新模式）：AI 执玩家反色，启发式评分选点 ----------
-       评分思路：对每个空交叉点 × 每种 AI 棋子打分，取最高分落子。
-       分数 = 进攻分（把该子放此处后能连成的“不同棋子”最长序列越长分越高，连成5个即胜）
-             + 防守分（对方在附近连成的潜在序列越长越要堵）× 防守权重
-             + 中心分（越靠近棋盘中心越容易往多方向发展）
-       难度按权重区分（用户指定：简单 0.4 / 普通 0.7 / 困难 1.0）：
-       - 进攻权重 atkW：难度越高越积极进攻；简单难度进攻意愿低，但防守基本保留，不会乱下；
-       - 简单难度从分数前 topN 个合理候选中随机选一个（有变化但不全盘乱下），普通/困难取最优；
-       - 困难难度使用增强攻防表（对四连/三连的攻防都更敏感），并锁定全盘最优。 */
+    /* ---------- 人机对战 AI ----------
+       三档难度（2026-11 调整）：
+       - 简单：原启发式，攻防权重低，在候选里随机取点，偶尔失误但不会乱下；
+       - 中等：= 原来的「困难」（增强攻防表 + 锁定最优），会主动堵三连、抢四连；
+       - 困难：改用下面的独立引擎 haChooseMove —— 形状评估 + 提前阻断 + 两层搜索，
+               不再等对方连到 3 子才反应，而是每一步都同时算「我在这里能得到什么形状」
+               和「我落完后对方最强的一手有多大」，因此会边拦边给自己做活三/冲四。
+       残局挑战固定用「中等」档：关卡是按旧困难 AI 验证过的，换引擎会改变可解性。 */
     var AI_LEVELS = {
         easy:   { atkW: 0.4, defK: 0.9, ctr: 0.4, topN: 4 },
-        normal: { atkW: 0.7, defK: 1.0, ctr: 0.8, topN: 1 },
+        normal: { atkW: 1.0, defK: 1.0, ctr: 1.2, topN: 1,
+                  line: [0, 0, 4, 14, 40, 120], def: [0, 0, 2, 16, 60, 200] },
         hard:   { atkW: 1.0, defK: 1.0, ctr: 1.2, topN: 1,
                   line: [0, 0, 4, 14, 40, 120], def: [0, 0, 2, 16, 60, 200] }
     };
-    // 基准攻防得分表（简单/普通难度基准），困难难度使用自己的增强表
+    // 基准攻防得分表（简单/中等难度基准），困难难度使用自己的增强表（见下方 haEvalPoint）
     var AI_BASE_LINE = [0, 0, 2, 6, 18, 60];
     var AI_BASE_DEF = [0, 0, 0, 8, 26, 100];
     var AI_BASE_DEFW = 1.15;
@@ -1079,12 +1087,13 @@
     ];
 
     /* ---------- 残局挑战数据 ----------
-     * 每关：玩家执黑先行，白方由困难难度 AI 应对（确定性）；不限步数，
+     * 每关：玩家执黑先行，白方由“中等”难度 AI 应对（确定性；残局模式 activeAiLevel() 固定返回 normal，
+     * 因为所有关卡都是按旧困难 AI 真实对弈生成并验证过的，换新引擎会改变可解性）；不限步数，
      * 玩家连成五子即挑战成功，白方先成五子或棋盘放满则挑战失败。
      * black/white：初始棋子 [行, 列, 棋子字]（0 起算）。
      * 简单：教学小残局。
-     * 普通/困难：由“防守优先”的 AI 对 AI 真实对弈生成——双方优先堵截对方，
-     *   进攻权重很低；普通截取 40 子（20 对 20）局面，困难截取 100 子（50 对 50）
+     * 中等/困难：由“防守优先”的 AI 对 AI 真实对弈生成——双方优先堵截对方，
+     *   进攻权重很低；中等截取 40 子（20 对 20）局面，困难截取 100 子（50 对 50）
      *   局面，均为黑方行棋。脚本已按“与游戏完全一致的判赢规则 + 困难 AI 推演”验证：
      *   - 双方都没有活四/一步杀，没有三连两头空，也没有肉眼可见的同色五连；
      *   - 黑方不存在两步杀，且对困难白 AI 存在一条不少于 9 个落子步骤的胜利线。
@@ -1260,9 +1269,10 @@
         return true;
     }
 
-    // 当前生效的 AI 难度：人机模式跟随玩家选择；残局挑战固定困难（与残局验证脚本一致，保证可解）
+    // 当前生效的 AI 难度：人机模式跟随玩家选择；残局挑战固定「中等」（即旧困难 AI，
+    // 关卡残局是按它验证过的，换新引擎会改变可解性，所以这里不能跟着玩家选）
     function activeAiLevel() {
-        return state.mode === 'puzzle' ? 'hard' : aiLevel;
+        return state.mode === 'puzzle' ? 'normal' : aiLevel;
     }
 
     // 人机/残局：AI 执子颜色（玩家反色）
@@ -1305,6 +1315,162 @@
         return null;
     }
 
+    /* ===== 困难 AI 引擎 BEGIN =====
+       规则前提：一行五连要求「五个不同的字」，同字在同一行里重复即作废。
+       引擎对每个候选点做三件事：
+         1) 形状评估：把经过该点的四条线上的所有「五格窗口」逐一检查，
+            统计能形成 五连 / 冲四（4 子 1 空）/ 三 / 二 的窗口数量；
+         2) 提前阻断：同一点再按对方视角评估一次，对方占了会多强，就多急着先占；
+         3) 两层搜索：模拟落子后重算对方最强的一手，用「我的形状 - 对方最强回应」定胜负，
+            这样它会一边压制对方成形，一边给自己造活三、冲四（双威胁额外加权）。
+       棋盘格式与主程序一致：board[r][c] = 'black_zhe' | null */
+    var HA_DIRS = [[1, 0], [0, 1], [1, 1], [1, -1]];
+    var HA_CHARS = ['zhe', 'shui', 'beng', 'de', 'zhu'];
+
+    function haCharOf(cell) {
+        return cell ? cell.substring(cell.indexOf('_') + 1) : '';
+    }
+
+    function haColorOf(cell) {
+        return cell ? cell.substring(0, cell.indexOf('_')) : '';
+    }
+
+    // 单点单字的形状分（只看经过该点的四方向五格窗口）
+    function haEvalPoint(board, r, c, color, ch) {
+        var five = 0, four = 0, three = 0, two = 0;
+        for (var d = 0; d < HA_DIRS.length; d++) {
+            var dr = HA_DIRS[d][0], dc = HA_DIRS[d][1];
+            for (var off = -4; off <= 0; off++) {
+                var mine = 1;          // 中心点已落子
+                var empty = 0;
+                var ok = true;
+                var seen = {};
+                seen[ch] = 1;          // 同字重复的窗口不成立，天然被排除
+                for (var k = 0; k < 5; k++) {
+                    if (k === -off) continue;                 // 跳过中心点
+                    var rr = r + (off + k) * dr;
+                    var cc = c + (off + k) * dc;
+                    if (rr < 0 || rr >= BOARD_SIZE || cc < 0 || cc >= BOARD_SIZE) { ok = false; break; }
+                    var cell = board[rr][cc];
+                    if (!cell) { empty++; continue; }
+                    if (haColorOf(cell) !== color) { ok = false; break; }
+                    var other = haCharOf(cell);
+                    if (seen[other]) { ok = false; break; }
+                    seen[other] = 1;
+                    mine++;
+                }
+                if (!ok) continue;
+                if (mine === 5) five++;
+                else if (mine === 4) four++;      // 还差 1 子成五（5 个字里必有 1 个没用过，必能补）
+                else if (mine === 3) three++;
+                else if (mine === 2) two++;
+            }
+        }
+        var score = five * 10000000 + four * 200000 + three * 900 + two * 60;
+        if (four >= 2) score += 4000000;           // 双冲四，基本无解
+        if (three >= 2) score += 2200;             // 双活三
+        return score;
+    }
+
+    // 该点上颜色 color 的最佳用字与得分
+    function haBestAt(board, r, c, color) {
+        var best = -1;
+        var bestCh = HA_CHARS[0];
+        for (var i = 0; i < HA_CHARS.length; i++) {
+            var s = haEvalPoint(board, r, c, color, HA_CHARS[i]);
+            if (s > best) { best = s; bestCh = HA_CHARS[i]; }
+        }
+        return { score: best, ch: bestCh };
+    }
+
+    // 候选点：已有棋子周围 2 格内的空点；空盘则给天元
+    function haCandidates(board) {
+        var hasStone = false;
+        for (var r = 0; r < BOARD_SIZE; r++) {
+            for (var c = 0; c < BOARD_SIZE; c++) {
+                if (board[r][c]) { hasStone = true; break; }
+            }
+            if (hasStone) break;
+        }
+        if (!hasStone) return [{ r: 7, c: 7 }];
+
+        var cells = [];
+        for (var r2 = 0; r2 < BOARD_SIZE; r2++) {
+            for (var c2 = 0; c2 < BOARD_SIZE; c2++) {
+                if (board[r2][c2]) continue;
+                var near = false;
+                for (var dr = -2; dr <= 2 && !near; dr++) {
+                    for (var dc = -2; dc <= 2; dc++) {
+                        var rr = r2 + dr, cc = c2 + dc;
+                        if (rr < 0 || rr >= BOARD_SIZE || cc < 0 || cc >= BOARD_SIZE) continue;
+                        if (board[rr][cc]) { near = true; break; }
+                    }
+                }
+                if (near) cells.push({ r: r2, c: c2 });
+            }
+        }
+        return cells;
+    }
+
+    function haChooseMove(board, myColor, oppColor) {
+        var cands = haCandidates(board);
+        if (!cands.length) return null;
+
+        var list = [];
+        var opWinPoints = [];
+        for (var i = 0; i < cands.length; i++) {
+            var p = cands[i];
+            var me = haBestAt(board, p.r, p.c, myColor);
+            var op = haBestAt(board, p.r, p.c, oppColor);
+            if (me.score >= 10000000) {                     // 能直接成五，赢
+                return { r: p.r, c: p.c, ch: me.ch };
+            }
+            var item = { r: p.r, c: p.c, my: me.score, ch: me.ch, opp: op.score };
+            list.push(item);
+            if (op.score >= 10000000) { opWinPoints.push(item); }   // 对方下一手能成五
+        }
+
+        if (opWinPoints.length) {
+            // 必须堵：在堵点里挑「自己落这儿收益最大」的，堵的同时顺势成形
+            var bestBlock = opWinPoints[0];
+            for (var b = 1; b < opWinPoints.length; b++) {
+                if (opWinPoints[b].my > bestBlock.my) bestBlock = opWinPoints[b];
+            }
+            return { r: bestBlock.r, c: bestBlock.c, ch: bestBlock.ch };
+        }
+
+        for (var s = 0; s < list.length; s++) {
+            list[s].rank = list[s].my + list[s].opp * 0.85;   // 攻 + 提前阻断
+        }
+        list.sort(function (a, b) { return b.rank - a.rank; });
+        var top = list.slice(0, 14);
+
+        var best = null;
+        var bestValue = -Infinity;
+        for (var t = 0; t < top.length; t++) {
+            var cand = top[t];
+            var oldCell = board[cand.r][cand.c];
+            board[cand.r][cand.c] = myColor + '_' + cand.ch;
+
+            var oppBestAfter = 0;
+            for (var q = 0; q < list.length; q++) {
+                var c2 = list[q];
+                if (c2.r === cand.r && c2.c === cand.c) continue;
+                var far = Math.abs(c2.r - cand.r) > 4 || Math.abs(c2.c - cand.c) > 4;
+                var sc = far ? c2.opp : haBestAt(board, c2.r, c2.c, oppColor).score;
+                if (sc > oppBestAfter) oppBestAfter = sc;
+            }
+            board[cand.r][cand.c] = oldCell;
+
+            var centerBonus = (7 - (Math.abs(cand.r - 7) + Math.abs(cand.c - 7)) / 2) * 2;
+            var value = cand.my - oppBestAfter * 0.92 + centerBonus;
+            if (value > bestValue) { bestValue = value; best = cand; }
+        }
+        if (!best) return null;
+        return { r: best.r, c: best.c, ch: best.ch };
+    }
+    /* ===== 困难 AI 引擎 END ===== */
+
     function aiMove() {
         var aiName = aiColor() + '_';
         // 所有字都可以重复使用；排序只是让 AI 优先尝试还没用过的字，
@@ -1323,7 +1489,17 @@
             return;
         }
 
-        // 2) 对方下一步能赢：优先堵住（块点选一个对 AI 评分最高的落子）
+        // 2) 困难：交给新引擎（它会同时评估进攻形状、提前阻断与对方的最强回应）
+        if (activeAiLevel() === 'hard') {
+            var hardPick = haChooseMove(state.boardChesses, aiColor(), state.aiPlayerColor);
+            if (hardPick) {
+                state.selectedChessName = aiName + hardPick.ch;
+                placeChess(hardPick.r, hardPick.c);
+                return;
+            }
+        }
+
+        // 3) 对方下一步能赢：优先堵住（块点选一个对 AI 评分最高的落子）
         var blockMove = findImmediateBlock(state.aiPlayerColor);
         if (blockMove) {
             var bestP = pieceOrder[0];
@@ -1987,7 +2163,7 @@
     function renderPuzzleList() {
         var tiers = [
             { key: 'easy', label: '简单' },
-            { key: 'normal', label: '普通' },
+            { key: 'normal', label: '中等' },
             { key: 'hard', label: '困难' }
         ];
         puzzleList.innerHTML = '';
@@ -3043,11 +3219,14 @@
         });
         suggestBtn.addEventListener('click', function () {
             showPopup('关于',
-                '作者：ZhengQianXu\n' +
-                '邮箱：2059984809@qq.com\n' +
-                'Github：https://github.com/ZhengQianXu\n' +
-                '如有任何建议或问题，欢迎联系作者！\n' +
-                '感谢您的支持！');
+                '五子棋 · 这谁绷得住\n' +
+                '版本 ' + APP_VERSION + '\n\n' +
+                '作者：' + APP_AUTHOR + '\n' +
+                '邮箱：' + APP_EMAIL + '\n' +
+                'GitHub：' + APP_GITHUB + '\n\n' +
+                APP_COPYRIGHT + '\n' +
+                '未经作者许可，不得转载、二次分发或用于商业用途。\n\n' +
+                '如有任何建议或问题，欢迎联系作者！');
         });
         bgmBtn.addEventListener('click', toggleBGM);
         effectBtn.addEventListener('click', toggleEffect);

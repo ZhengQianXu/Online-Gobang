@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 与网页皮肤 app.css 的主背景色一致，切换页面/首屏闪白时不会突兀 -->
+    <color name="brand_bg">#F2EEE6</color>
+    <color name="brand_bg_dark">#221D17</color>
+    <color name="icon_bg">#2B2118</color>
+    <color name="icon_grid">#D8B98C</color>
+</resources>
