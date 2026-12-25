@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <title>这谁绷得住 - 五子棋</title>
+    <!-- iOS「添加到主屏幕」需要的几项：全屏启动 + 名称 + 图标 -->
+    <link rel="manifest" href="manifest.webmanifest">
+    <meta name="theme-color" content="#2F6B52">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="这谁绷得住">
+    <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="app.css">
+</head>
+<body>
+    <div class="game-container">
+        <header class="game-header">
+            <div class="round-indicator">
+                <span id="blackArrow" class="arrow black-arrow">▶</span>
+                <span id="roundLabel" class="round-label">----</span>
+                <span id="whiteArrow" class="arrow white-arrow">◀</span>
+            </div>
+            <div id="turnRole" class="turn-role hidden"></div>
+            <div id="timer" class="timer">--</div>
+        </header>
+
+        <div class="mode-bar">
+            <button id="localModeBtn" class="mode-btn active">本地对战</button>
+            <button id="aiModeBtn" class="mode-btn">人机对战</button>
+            <button id="onlineModeBtn" class="mode-btn">联机对战</button>
+            <button id="puzzleModeBtn" class="mode-btn">残局挑战</button>
+        </div>
+
+        <div id="onlineStatusBar" class="online-status-bar hidden"></div>
+
+        <!-- AI 难度选择：仅在人机对战模式下显示 -->
+        <div id="aiLevelBar" style="display:none">
+            <span class="ai-level-label">AI 难度：</span>
+            <button id="aiEasy" class="mode-btn">简单</button>
+            <button id="aiNormal" class="mode-btn active">中等</button>
+            <button id="aiHard" class="mode-btn">困难</button>
+        </div>
+
+        <div class="pieces-tray">
+            <div class="tray-group">
+                <div class="tray-label">黑方</div>
+                <div id="blackPieces" class="pieces"></div>
+            </div>
+            <div class="tray-group">
+                <div class="tray-label">白方</div>
+                <div id="whitePieces" class="pieces"></div>
+            </div>
+        </div>
+
+        <div class="board-wrapper">
+            <div id="board" class="board"></div>
+        </div>
+
+        <div class="controls">
+            <div class="ctrl-row main-row">
+                <button id="startBtn" class="ctrl-btn start-btn">开始游戏</button>
+                <button id="surrenderBtn" class="ctrl-btn surrender-btn" style="display:none">认输</button>
+                <button id="exitBtn" class="ctrl-btn exit-btn">结束游戏</button>
+                <button id="undoBtn" class="ctrl-btn">悔棋(3)</button>
+                <button id="chatBtn" class="ctrl-btn" style="display:none">快捷聊天</button>
+            </div>
+            <div class="ctrl-row sub-row">
+                <button id="ruleBtn" class="ctrl-btn">规则</button>
+                <button id="suggestBtn" class="ctrl-btn">关于</button>
+                <button id="recordBtn" class="ctrl-btn">战绩</button>
+            </div>
+            <div class="ctrl-row sub-row">
+                <button id="bgmBtn" class="ctrl-btn">音乐：开</button>
+                <button id="effectBtn" class="ctrl-btn">音效：开</button>
+                <button id="timeBtn" class="ctrl-btn">计时：20秒</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="roomOverlay" class="overlay hidden">
+        <div class="popup">
+            <div class="popup-title">联机对战</div>
+            <div class="room-actions">
+                <button id="createRoomBtn" class="ctrl-btn start-btn">创建房间</button>
+                <label class="room-private"><input type="checkbox" id="privateRoomCb"> 私密房</label>
+                <span class="room-or">或</span>
+            </div>
+            <div class="room-actions">
+                <input id="roomCodeInput" type="text" placeholder="输入房间号" maxlength="6">
+                <input id="roomPassInput" type="text" class="room-pass-input" placeholder="密码" maxlength="4">
+                <button id="joinRoomBtn" class="ctrl-btn">加入</button>
+            </div>
+            <div class="room-actions">
+                <button id="matchBtn" class="ctrl-btn match-btn">随机匹配</button>
+                <span class="room-match-note">无需房间号，由服务器自动寻找对手</span>
+            </div>
+            <div class="room-note">温馨提示：如果加入私密房，需要额外输入密码</div>
+            <div id="onlineStatus" class="online-status"></div>
+            <div class="confirm-actions">
+                <button id="roomClose" class="ctrl-btn">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="victoryOverlay" class="overlay hidden">
+        <div class="victory-box">
+            <div id="victoryTip" class="victory-tip">黑方获胜!</div>
+            <!-- 结算图延迟到对局结束再加载（src 由 game.js 在 gameOver 时设置），加快首屏速度 -->
+            <img id="victoryImage" class="victory-image" alt="结算">
+            <div class="victory-actions">
+                <button id="restartBtn" class="ctrl-btn start-btn">再来一局</button>
+                <button id="backBtn" class="ctrl-btn">返回</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="confirmOverlay" class="overlay hidden">
+        <div class="popup">
+            <div id="confirmTitle" class="popup-title"></div>
+            <div id="confirmContent" class="popup-content"></div>
+            <div class="confirm-actions">
+                <button id="confirmCancel" class="ctrl-btn">取消</button>
+                <button id="confirmOk" class="ctrl-btn confirm-ok">确认结束</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="popupOverlay" class="overlay hidden">
+        <div class="popup">
+            <div id="popupTitle" class="popup-title"></div>
+            <div id="popupContent" class="popup-content"></div>
+            <button id="popupClose" class="ctrl-btn">关闭</button>
+        </div>
+    </div>
+
+    <!-- 战绩统计弹窗 -->
+    <div id="recordsOverlay" class="overlay hidden">
+        <div class="popup">
+            <div class="popup-title">战绩统计</div>
+            <div class="popup-content">
+                <div id="recordsSummary" class="records-summary"></div>
+                <div id="recordsModes" class="records-modes"></div>
+                <div class="records-note">战绩仅保存在本机浏览器中（同一次登录也长期有效）。</div>
+            </div>
+            <div class="confirm-actions">
+                <button id="recordClearBtn" class="ctrl-btn record-clear-btn">清空战绩</button>
+                <button id="recordCloseBtn" class="ctrl-btn">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 回合时间设置弹窗 -->
+    <div id="timeOverlay" class="overlay hidden">
+        <div class="popup">
+            <div class="popup-title">设置回合时间</div>
+            <div class="popup-content">
+                <div class="time-input-row">
+                    <input id="timeInput" type="number" min="5" max="60" step="1" value="20">
+                    <span class="room-or">秒（5-60）</span>
+                </div>
+                <div class="time-note">仅未在对局中时可修改；联机需对方同意。</div>
+            </div>
+            <div class="confirm-actions">
+                <button id="timeCancel" class="ctrl-btn">取消</button>
+                <button id="timeOk" class="ctrl-btn confirm-ok">确定</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 联机快捷聊天弹窗（固定短语，欢乐斗地主式喊话） -->
+    <div id="chatOverlay" class="overlay hidden">
+        <div class="popup">
+            <div class="popup-title">快捷聊天</div>
+            <div class="chat-note">点击短语立即发送并收起面板；仅可发送固定短语，服务端校验后转发给对方</div>
+            <div id="chatLog" class="chat-log"></div>
+            <div id="chatPhrases" class="chat-phrases"></div>
+            <div class="confirm-actions">
+                <button id="chatClose" class="ctrl-btn">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 残局挑战选择弹窗 -->
+    <div id="puzzleOverlay" class="overlay hidden">
+        <div class="popup popup-wide">
+            <div class="popup-title">残局挑战</div>
+            <div class="puzzle-note">你执黑先行，不限步数；先连成五子即挑战成功，白方先连成五子或棋盘放满则挑战失败。每关有 3 次悔棋，白方落子会亮起绿色高亮圈。中等、困难难度为 AI 真实对弈形成的残局局面。</div>
+            <div id="puzzleList" class="puzzle-list"></div>
+            <div class="confirm-actions">
+                <button id="puzzleClose" class="ctrl-btn">关闭</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 快捷聊天浮动消息：可同时显示多条，对方在左、己方在右，逐条自动消失 -->
+    <div id="chatBubbles" class="chat-bubbles"></div>
+
+    <audio id="bgmAudio" loop preload="auto">
+        <source src="Resources/music/bgm.mp3" type="audio/mpeg">
+    </audio>
+
+    <script src="game.js"></script>
+    <script>
+        // 只有 https（真正托管的 PWA）才注册离线缓存；局域网 http、安卓壳里的 127.0.0.1 都不注册
+        if ('serviceWorker' in navigator && location.protocol === 'https:') {
+            window.addEventListener('load', function () {
+                navigator.serviceWorker.register('sw.js').catch(function () {});
+            });
+        }
+    </script>
+</body>
+</html>
